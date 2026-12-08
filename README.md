@@ -32,7 +32,13 @@ cd android
 
 El APK quedará en `android/app/build/outputs/apk/debug/app-debug.apk`.
 
-## Funciones de la alpha
+## Funciones de la alpha 2
+
+- Interfaz reacomodada en horizontal para mostrar lienzo, inspector y línea de tiempo en pantallas bajas; los controles de deshacer/rehacer permanecen visibles en móvil.
+- Mantén presionado el pincel para abrir sus ajustes: preajustes de lápiz/tinta/marcador, punta redonda/cuadrada, tamaño, opacidad y estabilizador.
+- Selector de color avanzado con cuadro de saturación/valor, tono, campo HEX, paleta rápida y colores recientes.
+
+## Funciones heredadas de la alpha 1
 
 - Biblioteca local de proyectos: crear, abrir, renombrar, duplicar, importar JSON y eliminar proyectos.
 - Guardado automático por proyecto en IndexedDB (con respaldo compatible) y migración de los proyectos locales del primer prototipo.
