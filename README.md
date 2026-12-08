@@ -32,6 +32,13 @@ cd android
 
 El APK quedará en `android/app/build/outputs/apk/debug/app-debug.apk`.
 
+## Funciones de la alpha 4
+
+- Herramienta de relleno por áreas conectadas que toma el color activo; mantenla presionada para ajustar la tolerancia.
+- Navegación más natural del lienzo: también puedes empezar a arrastrar desde el espacio oscuro punteado que lo rodea. El movimiento, zoom y giro solo cambian la vista, nunca los píxeles del dibujo.
+- Clips y capas con creación de clips de animación o marcadores de video beta; los clips de animación se pueden alargar o acortar arrastrando su borde y al extenderlos se mantiene el último fotograma.
+- Los clips y la tolerancia se guardan junto con cada proyecto.
+
 ## Funciones de la alpha 3
 
 - La app inicia en una biblioteca de proyectos a pantalla completa con tarjetas, vistas previas, creación, importación, duplicación, renombrado y eliminación.

@@ -26,8 +26,14 @@ import { Share } from '@capacitor/share';
   let activeProjectId = '';
   let projectName = 'Pequeño salto';
   let frames = [];
+  let clips = [];
+  let activeClipId = '';
   let current = 0;
   let fps = 12;
+  let fillTolerance = 18;
+  let fillHoldTimer = null;
+  let fillHoldTriggered = false;
+  let clipResizeState = null;
   let tool = 'brush';
   let color = '#26252b';
   let size = 5;
@@ -197,7 +203,37 @@ import { Share } from '@capacitor/share';
   function activeRecord() {
     return projects.find((project) => project.id === activeProjectId);
   }
-
+  function activeClip() {
+    return clips.find((clip) => clip.id === activeClipId);
+  }
+  function isVideoClipActive() {
+    return activeClip()?.type === 'video';
+  }
+  function makeAnimationClip(name = `Animación ${clips.filter((clip) => clip.type === 'animation').length + 1}`, source = frames) {
+    const clipFrames = source.length ? source.map((frame) => {
+      const copy = makeCanvas();
+      copy.getContext('2d').drawImage(frame, 0, 0);
+      return frameData(copy);
+    }) : [frameData(blankFrame())];
+    return { id: createId(), name, type: 'animation', frames: clipFrames, current: 0, duration: clipFrames.length };
+  }
+  function saveActiveClipFrames() {
+    const clip = activeClip();
+    if (!clip || clip.type !== 'animation' || !frames.length) return;
+    clip.frames = frames.map(frameData);
+    clip.current = current;
+    clip.duration = frames.length;
+  }
+  function syncClipHeader() {
+    const clip = activeClip();
+    if (!clip) return;
+    $('#activeClipTitle').textContent = clip.name;
+    $('#activeClipType').textContent = clip.type === 'video' ? 'CLIP DE VIDEO · BETA' : 'CLIP DE ANIMACIÓN';
+    $('#videoBetaOverlay').hidden = clip.type !== 'video';
+    $('#artCanvas').style.visibility = clip.type === 'video' ? 'hidden' : '';
+    $('#onionCanvas').style.visibility = clip.type === 'video' ? 'hidden' : '';
+    $('#previewCanvas').style.visibility = clip.type === 'video' ? 'hidden' : '';
+  }
   function openDatabase() {
     if (!('indexedDB' in window)) return Promise.resolve(null);
     if (databasePromise) return databasePromise;
@@ -257,11 +293,23 @@ import { Share } from '@capacitor/share';
 
   function updateActiveRecord() {
     const project = activeRecord();
-    if (!project || !frames.length) return;
+    if (!project) return;
+    const selected = activeClip();
+    if (selected?.type === 'animation' && frames.length) {
+      selected.frames = frames.map(frameData);
+      selected.current = current;
+      selected.duration = frames.length;
+    }
+    const lastAnimation = selected?.type === 'animation' ? selected : clips.find((clip) => clip.type === 'animation');
     project.name = projectName;
     project.fps = fps;
-    project.current = current;
-    project.frames = frames.map(frameData);
+    project.current = lastAnimation?.current || 0;
+    project.frames = lastAnimation?.frames || (frames.length ? frames.map(frameData) : []);
+    project.clips = clips.map((clip) => clip.type === 'animation'
+      ? { ...clip, frames: [...(clip.frames || [])] }
+      : { id: clip.id, name: clip.name, type: 'video', duration: clip.duration || 24 });
+    project.activeClipId = activeClipId;
+    project.fillTolerance = fillTolerance;
     project.brush = { size, opacity, smoothing, tip: brushTip, color };
     project.updatedAt = Date.now();
   }
@@ -329,6 +377,166 @@ import { Share } from '@capacitor/share';
     redoStack = [];
   }
 
+  function renderClips() {
+    const list = $('#clipsList');
+    const track = $('#clipsTrack');
+    if (!list || !track) return;
+    list.replaceChildren();
+    track.replaceChildren();
+    let offset = 0;
+    clips.forEach((clip, index) => {
+      const duration = Math.max(1, Number(clip.duration) || (clip.type === 'animation' ? clip.frames?.length : 24) || 1);
+      const card = document.createElement('div');
+      card.className = `clip-layer-card${clip.id === activeClipId ? ' selected' : ''}${clip.type === 'video' ? ' video' : ''}`;
+      card.dataset.clipId = clip.id;
+      const icon = document.createElement('span');
+      icon.className = 'clip-layer-icon';
+      icon.textContent = clip.type === 'video' ? '▶' : '▤';
+      const copy = document.createElement('span');
+      copy.className = 'clip-layer-copy';
+      const title = document.createElement('strong');
+      title.textContent = clip.name;
+      const meta = document.createElement('span');
+      meta.textContent = `${clip.type === 'video' ? 'VIDEO · BETA' : 'ANIMACIÓN'} · ${duration} fotogramas`;
+      copy.append(title, meta);
+      const actions = document.createElement('span');
+      actions.className = 'clip-layer-actions';
+      const select = document.createElement('button');
+      select.type = 'button';
+      select.dataset.action = 'select';
+      select.title = 'Seleccionar clip';
+      select.setAttribute('aria-label', `Seleccionar ${clip.name}`);
+      select.textContent = '↗';
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'clip-delete';
+      remove.dataset.action = 'delete';
+      remove.title = 'Eliminar clip';
+      remove.setAttribute('aria-label', `Eliminar ${clip.name}`);
+      remove.textContent = '×';
+      actions.append(select, remove);
+      card.append(icon, copy, actions);
+      list.appendChild(card);
+
+      const block = document.createElement('button');
+      block.type = 'button';
+      block.className = `timeline-clip-block${clip.type === 'video' ? ' video' : ''}${clip.id === activeClipId ? ' selected' : ''}`;
+      block.dataset.clipId = clip.id;
+      block.style.left = `${offset}px`;
+      block.style.width = `${Math.max(45, duration * 59 - 4)}px`;
+      block.title = `${clip.name} · ${duration} fotogramas`;
+      const blockName = document.createElement('strong');
+      blockName.textContent = clip.type === 'video' ? `▶ ${clip.name}` : `▤ ${clip.name}`;
+      const blockDuration = document.createElement('small');
+      blockDuration.textContent = `${duration}f`;
+      block.append(blockName, blockDuration);
+      if (clip.type === 'animation') {
+        const resize = document.createElement('span');
+        resize.className = 'clip-resize';
+        resize.dataset.resizeClip = clip.id;
+        resize.title = 'Arrastra para cambiar la duración';
+        block.appendChild(resize);
+      }
+      track.appendChild(block);
+      offset += duration * 59;
+    });
+    track.style.width = `${Math.max($('#framesViewport').clientWidth, offset + 4)}px`;
+    $('#clipsCountLabel').textContent = `${clips.length} ${clips.length === 1 ? 'clip' : 'clips'}`;
+    syncClipHeader();
+  }
+
+  async function selectClip(id) {
+    const target = clips.find((clip) => clip.id === id);
+    if (!target || id === activeClipId) return;
+    saveActiveClipFrames();
+    activeClipId = id;
+    if (target.type === 'animation') {
+      const restored = await Promise.all((target.frames || []).map(restoreData));
+      frames = restored.length ? restored : [blankFrame()];
+      current = Math.max(0, Math.min(Number(target.current) || 0, frames.length - 1));
+      drawMain();
+      syncFrameData();
+    } else {
+      pctx.clearRect(0, 0, W, H);
+      syncClipHeader();
+    }
+    renderClips();
+    persist();
+  }
+
+  function addAnimationClip() {
+    saveActiveClipFrames();
+    const clip = makeAnimationClip(undefined, [blankFrame()]);
+    clips.push(clip);
+    activeClipId = clip.id;
+    frames = [blankFrame()];
+    current = 0;
+    drawMain();
+    syncFrameData();
+    renderClips();
+    $('#clipTypeMenu').hidden = true;
+    persist();
+    notify('Nuevo clip de animación');
+  }
+  function addVideoClip() {
+    saveActiveClipFrames();
+    const number = clips.filter((clip) => clip.type === 'video').length + 1;
+    const clip = { id: createId(), name: `Video ${number}`, type: 'video', duration: 24 };
+    clips.push(clip);
+    activeClipId = clip.id;
+    $('#clipTypeMenu').hidden = true;
+    renderClips();
+    persist();
+    notify('Marcador beta de video añadido');
+  }
+  function openClips() {
+    renderClips();
+    $('#clipTypeMenu').hidden = true;
+    $('#clipsModal').hidden = false;
+  }
+  function showClipTypeMenu() {
+    openClips();
+    $('#clipTypeMenu').hidden = false;
+  }
+  async function removeClip(id) {
+    if (clips.length <= 1) return notify('Debe quedar al menos un clip');
+    const removed = clips.find((clip) => clip.id === id);
+    if (!removed) return;
+    clips = clips.filter((clip) => clip.id !== id);
+    if (activeClipId === id) {
+      activeClipId = '';
+      const next = clips.find((clip) => clip.type === 'animation') || clips[0];
+      await selectClip(next.id);
+    } else {
+      renderClips();
+    }
+    persist();
+    notify(`Se eliminó ${removed.name}`);
+  }
+  function applyClipDuration(clip, duration) {
+    const oldLength = clip.frames?.length || 1;
+    const nextLength = Math.max(1, Math.min(240, Math.round(duration)));
+    const lastFrameData = clip.frames?.[oldLength - 1] || frameData(blankFrame());
+    if (nextLength < oldLength) clip.frames.length = nextLength;
+    else while (clip.frames.length < nextLength) clip.frames.push(lastFrameData);
+    clip.duration = nextLength;
+    clip.current = Math.min(Number(clip.current) || 0, nextLength - 1);
+    if (clip.id === activeClipId) {
+      if (nextLength < frames.length) frames.length = nextLength;
+      else while (frames.length < nextLength) {
+        const copy = makeCanvas();
+        copy.getContext('2d').drawImage(frames[frames.length - 1], 0, 0);
+        frames.push(copy);
+      }
+      current = Math.min(current, frames.length - 1);
+      drawMain();
+      syncFrameData();
+    } else {
+      renderClips();
+    }
+    persist();
+  }
+
   function syncFrameData() {
     framesRow.innerHTML = '';
     ruler.innerHTML = '';
@@ -362,6 +570,13 @@ import { Share } from '@capacitor/share';
     $('#playBtn').innerHTML = isPlaying
       ? '<svg viewBox="0 0 24 24"><path d="M7 5h4v14H7zm7 0h4v14h-4z"/></svg><span>Pausar</span>'
       : '<svg viewBox="0 0 24 24"><path d="m8 5 12 7-12 7z"/></svg><span>Reproducir</span>';
+    const clip = activeClip();
+    if (clip?.type === 'animation') {
+      clip.duration = frames.length;
+      clip.current = current;
+      clip.frames = frames.map(frameData);
+      renderClips();
+    }
   }
 
   function selectFrame(index) {
@@ -481,10 +696,10 @@ import { Share } from '@capacitor/share';
     });
     const labels = {
       brush: ['✳', 'Pincel'], eraser: ['⌫', 'Borrador'], line: ['／', 'Línea'],
-      rectangle: ['□', 'Rectángulo'], ellipse: ['◯', 'Elipse'],
+      rectangle: ['□', 'Rectángulo'], ellipse: ['◯', 'Elipse'], fill: ['◈', 'Relleno'],
     };
-    $('#currentToolIcon').textContent = labels[tool][0];
-    $('#currentToolName').textContent = labels[tool][1];
+    $('#currentToolIcon').textContent = labels[tool]?.[0] || '✳';
+    $('#currentToolName').textContent = labels[tool]?.[1] || 'Pincel';
     art.style.cursor = tool === 'eraser' ? 'cell' : 'crosshair';
   }
 
@@ -647,6 +862,102 @@ import { Share } from '@capacitor/share';
     applyCameraView();
     showGestureHud(`VISTA · ${Math.round(zoom * 100)}% · ${rotationLabel()}`);
   }
+  function fillAt(location) {
+    const x = Math.floor(location.x);
+    const y = Math.floor(location.y);
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const image = ctx.getImageData(0, 0, W, H);
+    const pixels = image.data;
+    const start = (y * W + x) * 4;
+    const target = [pixels[start], pixels[start + 1], pixels[start + 2], pixels[start + 3]];
+    const replacement = [parseInt(color.slice(1, 3), 16), parseInt(color.slice(3, 5), 16), parseInt(color.slice(5, 7), 16), 255];
+    if (target.every((channel, index) => channel === replacement[index])) return;
+    const threshold = fillTolerance * 2.55;
+    const thresholdSquared = threshold * threshold * 3;
+    const visited = new Uint8Array(W * H);
+    const matches = (pixelIndex) => {
+      if (visited[pixelIndex]) return false;
+      const i = pixelIndex * 4;
+      if (Math.abs(pixels[i + 3] - target[3]) > threshold) return false;
+      if (target[3] < 8) return pixels[i + 3] < 8;
+      const dr = pixels[i] - target[0];
+      const dg = pixels[i + 1] - target[1];
+      const db = pixels[i + 2] - target[2];
+      return dr * dr + dg * dg + db * db <= thresholdSquared;
+    };
+    const stack = [[x, y]];
+    while (stack.length) {
+      const [seedX, seedY] = stack.pop();
+      const seedIndex = seedY * W + seedX;
+      if (!matches(seedIndex)) continue;
+      let left = seedX;
+      let right = seedX;
+      while (left > 0 && matches(seedY * W + left - 1)) left--;
+      while (right < W - 1 && matches(seedY * W + right + 1)) right++;
+      for (let fillX = left; fillX <= right; fillX++) {
+        const pixelIndex = seedY * W + fillX;
+        const i = pixelIndex * 4;
+        visited[pixelIndex] = 1;
+        pixels[i] = replacement[0];
+        pixels[i + 1] = replacement[1];
+        pixels[i + 2] = replacement[2];
+        pixels[i + 3] = replacement[3];
+      }
+      for (const neighborY of [seedY - 1, seedY + 1]) {
+        if (neighborY < 0 || neighborY >= H) continue;
+        let inRun = false;
+        for (let scanX = left; scanX <= right; scanX++) {
+          const matched = matches(neighborY * W + scanX);
+          if (matched && !inRun) stack.push([scanX, neighborY]);
+          inRun = matched;
+        }
+      }
+    }
+    pushHistory();
+    ctx.putImageData(image, 0, 0);
+    commitCanvasToCurrentFrame();
+    drawOnion();
+    syncFrameData();
+    persist();
+  }
+
+  function openFillSettings() {
+    $('#fillColorPreview').style.background = color;
+    $('#fillColorHex').textContent = color.toUpperCase();
+    $('#fillToleranceRange').value = fillTolerance;
+    $('#fillToleranceValue').textContent = `${fillTolerance}%`;
+    $('#fillSettingsModal').hidden = false;
+  }
+  const fillToolButton = document.querySelector('.tool[data-tool="fill"]');
+  fillToolButton.addEventListener('pointerdown', () => {
+    clearTimeout(fillHoldTimer);
+    fillHoldTriggered = false;
+    fillHoldTimer = setTimeout(() => {
+      fillHoldTriggered = true;
+      openFillSettings();
+    }, 475);
+  });
+  fillToolButton.addEventListener('pointerup', () => {
+    clearTimeout(fillHoldTimer);
+    if (fillHoldTriggered) setTimeout(() => { fillHoldTriggered = false; }, 700);
+  });
+  fillToolButton.addEventListener('pointercancel', () => clearTimeout(fillHoldTimer));
+  fillToolButton.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
+    fillHoldTriggered = true;
+    openFillSettings();
+    setTimeout(() => { fillHoldTriggered = false; }, 700);
+  });
+  $('#closeFillSettings').addEventListener('click', () => { $('#fillSettingsModal').hidden = true; });
+  $('#fillSettingsModal').addEventListener('click', (event) => {
+    if (event.target.id === 'fillSettingsModal') event.currentTarget.hidden = true;
+  });
+  $('#fillToleranceRange').addEventListener('input', (event) => {
+    fillTolerance = Number(event.target.value);
+    $('#fillToleranceValue').textContent = `${fillTolerance}%`;
+    persist();
+  });
+
   function beginDrawing(event) {
     drawing = true;
     drawPointerId = event.pointerId;
@@ -679,25 +990,36 @@ import { Share } from '@capacitor/share';
       ctx.restore();
     }
   }
-  art.addEventListener('pointerdown', (event) => {
-    if (isPlaying) return;
-    art.setPointerCapture(event.pointerId);
+  $('#stageWrap').addEventListener('pointerdown', (event) => {
+    if (isPlaying || isVideoClipActive() || event.target.closest('button,input,canvas:not(#artCanvas)')) return;
+    const location = point(event);
+    const insideCanvas = location.x >= 0 && location.y >= 0 && location.x < W && location.y < H;
+    const startedOnSurroundingSpace = !insideCanvas || event.target === $('#stageWrap');
+    const shouldPan = navigationMode || startedOnSurroundingSpace;
+    $('#stageWrap').setPointerCapture(event.pointerId);
     activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (activePointers.size >= 2) {
       beginPinchGesture();
       return;
     }
-    if (navigationMode) {
+    if (shouldPan) {
       gestureMode = 'pan';
       navigationStart = { x: event.clientX, y: event.clientY, panX, panY };
-      showGestureHud('MOVER · arrastra para desplazar el lienzo');
+      showGestureHud(startedOnSurroundingSpace && !navigationMode
+        ? 'MOVER · arrastra desde el espacio exterior al lienzo'
+        : 'MOVER · arrastra para desplazar el lienzo');
       applyCameraView();
+      return;
+    }
+    if (tool === 'fill') {
+      gestureMode = 'fill';
+      fillAt(location);
       return;
     }
     gestureMode = 'draw';
     beginDrawing(event);
   });
-  art.addEventListener('pointermove', (event) => {
+  $('#stageWrap').addEventListener('pointermove', (event) => {
     if (activePointers.has(event.pointerId)) activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (activePointers.size >= 2) {
       if (gestureMode !== 'pinch') beginPinchGesture();
@@ -772,14 +1094,18 @@ import { Share } from '@capacitor/share';
     activePointers.delete(event.pointerId);
     if (activePointers.size === 0) gestureMode = 'none';
   }
-  art.addEventListener('pointerup', endPointer);
-  art.addEventListener('pointercancel', endPointer);
+  $('#stageWrap').addEventListener('pointerup', endPointer);
+  $('#stageWrap').addEventListener('pointercancel', endPointer);
   $('#stageWrap').addEventListener('dblclick', () => resetCameraView());
 
   document.querySelectorAll('.tool[data-tool]').forEach((button) => {
     button.addEventListener('click', () => {
       if (button.dataset.tool === 'brush' && brushHoldTriggered) {
         brushHoldTriggered = false;
+        return;
+      }
+      if (button.dataset.tool === 'fill' && fillHoldTriggered) {
+        fillHoldTriggered = false;
         return;
       }
       setTool(button.dataset.tool);
@@ -995,6 +1321,69 @@ import { Share } from '@capacitor/share';
     notify('Fotograma eliminado');
   });
 
+  $('#clipsTool').addEventListener('click', openClips);
+  $('#clipsMenuBtn').addEventListener('click', openClips);
+  $('#newClipQuickBtn').addEventListener('click', showClipTypeMenu);
+  $('#closeClips').addEventListener('click', () => {
+    $('#clipsModal').hidden = true;
+    $('#clipTypeMenu').hidden = true;
+  });
+  $('#clipsModal').addEventListener('click', (event) => {
+    if (event.target.id === 'clipsModal') {
+      event.currentTarget.hidden = true;
+      $('#clipTypeMenu').hidden = true;
+    }
+  });
+  $('#clipAddBtn').addEventListener('click', (event) => {
+    event.stopPropagation();
+    $('#clipTypeMenu').hidden = !$('#clipTypeMenu').hidden;
+  });
+  $('#addAnimationClipBtn').addEventListener('click', addAnimationClip);
+  $('#addVideoClipBtn').addEventListener('click', addVideoClip);
+  $('#clipsList').addEventListener('click', (event) => {
+    const card = event.target.closest('.clip-layer-card');
+    if (!card) return;
+    const action = event.target.closest('[data-action]')?.dataset.action;
+    if (action === 'delete') removeClip(card.dataset.clipId);
+    else selectClip(card.dataset.clipId);
+  });
+  $('#clipsTrack').addEventListener('click', (event) => {
+    if (event.target.closest('.clip-resize')) return;
+    const block = event.target.closest('.timeline-clip-block');
+    if (block) selectClip(block.dataset.clipId);
+  });
+  $('#clipsTrack').addEventListener('pointerdown', (event) => {
+    const handle = event.target.closest('[data-resize-clip]');
+    if (!handle) return;
+    const clip = clips.find((item) => item.id === handle.dataset.resizeClip);
+    if (!clip) return;
+    event.preventDefault();
+    event.stopPropagation();
+    clipResizeState = { id: clip.id, startX: event.clientX, duration: clip.duration || clip.frames.length };
+    document.body.classList.add('clips-track-resize-active');
+    handle.setPointerCapture?.(event.pointerId);
+  });
+  window.addEventListener('pointermove', (event) => {
+    if (!clipResizeState) return;
+    const clip = clips.find((item) => item.id === clipResizeState.id);
+    if (!clip) return;
+    const duration = Math.max(1, Math.min(240, Math.round(clipResizeState.duration + (event.clientX - clipResizeState.startX) / 59)));
+    const block = $('#clipsTrack').querySelector(`[data-clip-id="${CSS.escape(clip.id)}"]`);
+    if (block) {
+      block.style.width = `${Math.max(45, duration * 59 - 4)}px`;
+      const label = block.querySelector('small');
+      if (label) label.textContent = `${duration}f`;
+    }
+  });
+  window.addEventListener('pointerup', (event) => {
+    if (!clipResizeState) return;
+    const clip = clips.find((item) => item.id === clipResizeState.id);
+    const duration = Math.max(1, Math.min(240, Math.round(clipResizeState.duration + (event.clientX - clipResizeState.startX) / 59)));
+    clipResizeState = null;
+    document.body.classList.remove('clips-track-resize-active');
+    if (clip) applyClipDuration(clip, duration);
+  });
+
   $('#importImageBtn').addEventListener('click', () => $('#imageInput').click());
   $('#imageInput').addEventListener('change', (event) => {
     const file = event.target.files?.[0];
@@ -1063,6 +1452,10 @@ import { Share } from '@capacitor/share';
     syncFrameData();
   }
   function togglePlayback() {
+    if (isVideoClipActive()) {
+      notify('La reproducción de video estará disponible en una próxima versión');
+      return;
+    }
     if (isPlaying) {
       stopPlayback();
       return;
@@ -1099,9 +1492,14 @@ import { Share } from '@capacitor/share';
     }
   });
   function currentProjectFile() {
+    updateActiveRecord();
     return {
       format: 'lig-animation-project', version: 1, id: activeProjectId, name: projectName,
-      width: W, height: H, fps, current, brush: { size, opacity, smoothing, tip: brushTip, color }, frames: frames.map(frameData),
+      width: W, height: H, fps, current, fillTolerance, activeClipId,
+      brush: { size, opacity, smoothing, tip: brushTip, color }, frames: frames.map(frameData),
+      clips: clips.map((clip) => clip.type === 'animation'
+        ? { ...clip, frames: [...(clip.frames || [])] }
+        : { id: clip.id, name: clip.name, type: 'video', duration: clip.duration || 24 }),
     };
   }
   $('#saveProjectBtn').addEventListener('click', async () => {
@@ -1140,9 +1538,12 @@ import { Share } from '@capacitor/share';
     updateBrushPreview();
   }
   function newProjectRecord(name, frameCanvases = [blankFrame()], projectFps = 12) {
+    const id = createId();
+    const savedFrames = frameCanvases.map(frameData);
+    const clip = { id: createId(), name: 'Animación 1', type: 'animation', frames: [...savedFrames], current: 0, duration: savedFrames.length };
     return {
-      id: createId(), name, fps: projectFps, current: 0, brush: defaultBrushSettings(),
-      frames: frameCanvases.map(frameData), updatedAt: Date.now(),
+      id, name, fps: projectFps, current: 0, brush: defaultBrushSettings(),
+      frames: [...savedFrames], clips: [clip], activeClipId: clip.id, updatedAt: Date.now(),
     };
   }
   function renderProjectList() {
@@ -1246,8 +1647,23 @@ import { Share } from '@capacitor/share';
     activeProjectId = record.id;
     projectName = record.name || 'Sin título';
     fps = Number(record.fps) || 12;
+    fillTolerance = Number.isFinite(Number(record.fillTolerance)) ? Math.max(0, Math.min(100, Number(record.fillTolerance))) : 18;
     frames = incoming.length ? incoming : [blankFrame()];
     current = Math.max(0, Math.min(Number(record.current) || 0, frames.length - 1));
+    clips = (record.clips || []).map((clip) => clip.type === 'animation'
+      ? { ...clip, frames: [...(clip.frames || [])] }
+      : { ...clip });
+    if (!clips.length) {
+      const fallbackClip = makeAnimationClip('Animación 1', frames);
+      clips = [fallbackClip];
+    }
+    activeClipId = clips.some((clip) => clip.id === record.activeClipId)
+      ? record.activeClipId : (clips.find((clip) => clip.type === 'animation') || clips[0]).id;
+    const loadedClip = activeClip();
+    if (loadedClip?.type === 'animation' && loadedClip.frames?.length) {
+      frames = await Promise.all(loadedClip.frames.map(restoreData));
+      current = Math.max(0, Math.min(Number(loadedClip.current) || 0, frames.length - 1));
+    }
     applyProjectBrush(record.brush);
     undoStack = [];
     redoStack = [];
@@ -1258,6 +1674,7 @@ import { Share } from '@capacitor/share';
     setFpsDisplay();
     drawMain();
     syncFrameData();
+    renderClips();
     renderProjectList();
     $('#projectsModal').hidden = true;
     resetCameraView();
@@ -1282,11 +1699,19 @@ import { Share } from '@capacitor/share';
     if (id === activeProjectId) updateActiveRecord();
     const source = projects.find((project) => project.id === id);
     if (!source) return;
+    const copiedClips = (source.clips || []).map((clip) => ({
+      ...clip,
+      id: createId(),
+      ...(clip.type === 'animation' ? { frames: [...(clip.frames || [])] } : {}),
+    }));
+    const activeClipIndex = (source.clips || []).findIndex((clip) => clip.id === source.activeClipId);
     const copy = {
       ...source,
       id: createId(),
       name: `${source.name} (copia)`,
       frames: [...(source.frames || [])],
+      clips: copiedClips,
+      activeClipId: copiedClips[activeClipIndex]?.id || copiedClips[0]?.id || '',
       current: source.current || 0,
       updatedAt: Date.now(),
     };
@@ -1345,7 +1770,8 @@ import { Share } from '@capacitor/share';
         id: createId(), name: `${data.name || file.name.replace(/\.json$/i, '')} (importado)`,
         fps: Number(data.fps) || 12, current: Math.min(Number(data.current) || 0, data.frames.length - 1),
         brush: { ...defaultBrushSettings(), ...(data.brush || {}) },
-        frames: data.frames, updatedAt: Date.now(),
+        frames: data.frames, clips: Array.isArray(data.clips) ? data.clips : undefined,
+        activeClipId: data.activeClipId, fillTolerance: data.fillTolerance, updatedAt: Date.now(),
       };
       projects.push(imported);
       await activateProject(imported.id);
@@ -1445,13 +1871,25 @@ import { Share } from '@capacitor/share';
   });
 
   function normalizeProjectRecord(project) {
+    const id = typeof project.id === 'string' ? project.id : createId();
+    const savedFrames = Array.isArray(project.frames) ? project.frames : [];
+    const savedClips = Array.isArray(project.clips) ? project.clips.filter((clip) => clip && (clip.type === 'animation' || clip.type === 'video')).map((clip, index) => {
+      const clipId = typeof clip.id === 'string' ? clip.id : createId();
+      if (clip.type === 'video') return { id: clipId, name: typeof clip.name === 'string' ? clip.name : `Video ${index + 1}`, type: 'video', duration: Math.max(1, Math.min(240, Number(clip.duration) || 24)) };
+      const clipFrames = Array.isArray(clip.frames) && clip.frames.length ? clip.frames.filter((frame) => typeof frame === 'string' && frame.startsWith('data:image/')) : savedFrames;
+      return { id: clipId, name: typeof clip.name === 'string' ? clip.name : `Animación ${index + 1}`, type: 'animation', frames: clipFrames, current: Math.max(0, Number(clip.current) || 0), duration: clipFrames.length || 1 };
+    }) : [];
+    const clips = savedClips.length ? savedClips : [{ id: createId(), name: 'Animación 1', type: 'animation', frames: [...savedFrames], current: Number(project.current) || 0, duration: savedFrames.length || 1 }];
     return {
-      id: typeof project.id === 'string' ? project.id : createId(),
+      id,
       name: typeof project.name === 'string' && project.name.trim() ? project.name : 'Sin título',
       fps: Number(project.fps) || 12,
       current: Number(project.current) || 0,
+      fillTolerance: Number.isFinite(Number(project.fillTolerance)) ? Math.max(0, Math.min(100, Number(project.fillTolerance))) : 18,
       brush: { ...defaultBrushSettings(), ...(project.brush || {}) },
-      frames: Array.isArray(project.frames) ? project.frames : [],
+      frames: savedFrames,
+      clips,
+      activeClipId: clips.some((clip) => clip.id === project.activeClipId) ? project.activeClipId : clips.find((clip) => clip.type === 'animation')?.id || clips[0].id,
       updatedAt: Number(project.updatedAt) || Date.now(),
     };
   }
@@ -1481,6 +1919,7 @@ import { Share } from '@capacitor/share';
     const record = activeRecord();
     projectName = record.name;
     fps = Number(record.fps) || 12;
+    fillTolerance = Number.isFinite(Number(record.fillTolerance)) ? Math.max(0, Math.min(100, Number(record.fillTolerance))) : 18;
     applyProjectBrush(record.brush);
     try {
       const savedRecents = JSON.parse(localStorage.getItem('lig-color-recents') || '[]');
@@ -1490,6 +1929,17 @@ import { Share } from '@capacitor/share';
     frames = await Promise.all((record.frames || []).map(restoreData));
     if (!frames.length) frames = [blankFrame()];
     current = Math.max(0, Math.min(Number(record.current) || 0, frames.length - 1));
+    clips = (record.clips || []).map((clip) => clip.type === 'animation'
+      ? { ...clip, frames: [...(clip.frames || [])] }
+      : { ...clip });
+    if (!clips.length) clips = [makeAnimationClip('Animación 1', frames)];
+    activeClipId = clips.some((clip) => clip.id === record.activeClipId)
+      ? record.activeClipId : (clips.find((clip) => clip.type === 'animation') || clips[0]).id;
+    const startupClip = activeClip();
+    if (startupClip?.type === 'animation' && startupClip.frames?.length) {
+      frames = await Promise.all(startupClip.frames.map(restoreData));
+      current = Math.max(0, Math.min(Number(startupClip.current) || 0, frames.length - 1));
+    }
     $('#projectName').textContent = projectName;
     $('#settingsProjectName').textContent = projectName;
     $('.info-card strong').textContent = projectName;
@@ -1497,6 +1947,7 @@ import { Share } from '@capacitor/share';
     resetCameraView();
     drawMain();
     syncFrameData();
+    renderClips();
     persist();
     openProjects();
   }
