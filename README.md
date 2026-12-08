@@ -32,15 +32,14 @@ cd android
 
 El APK quedará en `android/app/build/outputs/apk/debug/app-debug.apk`.
 
-## Funciones del prototipo
+## Funciones de la alpha
 
-- Lienzo 16:9 con un ejercicio de animación de 8 fotogramas.
-- Dibujo libre, borrador, línea, rectángulo y elipse.
-- Selector de color, paleta rápida, grosor y opacidad.
-- Línea de tiempo para añadir, duplicar, seleccionar y eliminar fotogramas.
-- Reproducción con velocidad ajustable y piel de cebolla.
-- Deshacer/rehacer, cuadrícula, zoom y atajos de teclado.
-- Exportación del fotograma como PNG y guardado del proyecto como JSON; en Android se abre la hoja de compartir del sistema para guardar o enviar los archivos.
-- Guardado automático local en el navegador o en la app.
+- Biblioteca local de proyectos: crear, abrir, renombrar, duplicar, importar JSON y eliminar proyectos.
+- Guardado automático por proyecto en IndexedDB (con respaldo compatible) y migración de los proyectos locales del primer prototipo.
+- Lienzo 16:9 con ejercicio de animación de muestra; pincel, borrador, línea, rectángulo y elipse.
+- Importación de imágenes locales para colocarlas centradas en el fotograma actual.
+- Línea de tiempo para añadir, duplicar, seleccionar y eliminar fotogramas; reproducción, FPS y piel de cebolla.
+- Selector de color, grosor, opacidad, deshacer/rehacer, cuadrícula, zoom y atajos de teclado.
+- Exportación de fotogramas PNG y de proyectos JSON. En Android se abre la hoja de compartir del sistema para guardar o enviar archivos.
 
-Los dibujos se guardan localmente en el dispositivo. No se suben a ningún servidor.
+Los proyectos y dibujos se guardan localmente en el dispositivo; no se suben a ningún servidor.

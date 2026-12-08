@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#101116" />
   <title>Lig — Estudio de animación 2D</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="project-ui.css" />
 </head>
 <body>
   <div class="app-shell">
@@ -13,7 +14,7 @@
       <div class="brand-wrap">
         <a class="brand" href="#" aria-label="Lig inicio"><span class="brand-mark">L</span><span>lig<span class="brand-dot">.</span></span></a>
         <span class="top-divider"></span>
-        <div class="project-name"><span class="project-eyebrow">PROYECTO</span><strong id="projectName">Pequeño salto</strong><span class="save-state"><i></i> Guardado</span></div>
+        <div class="project-name"><span class="project-eyebrow">PROYECTO</span><button class="project-trigger" id="openProjectsBtn" title="Administrar proyectos"><strong id="projectName">Pequeño salto</strong><span>⌄</span></button><span class="save-state"><i></i> Guardado</span></div>
       </div>
       <div class="top-actions">
         <button class="icon-button undo-button" id="undoBtn" title="Deshacer (Ctrl+Z)" aria-label="Deshacer"><svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5M4 9h9a7 7 0 0 1 0 14h-1"/></svg></button>
@@ -33,6 +34,7 @@
           <button class="tool" data-tool="line" title="Línea (L)" aria-label="Línea"><svg viewBox="0 0 24 24"><path d="M5 19 19 5"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/></svg></button>
           <button class="tool" data-tool="rectangle" title="Rectángulo (R)" aria-label="Rectángulo"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="1"/></svg></button>
           <button class="tool" data-tool="ellipse" title="Elipse (O)" aria-label="Elipse"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="9" ry="7"/></svg></button>
+          <button class="tool" id="importImageBtn" title="Agregar imagen" aria-label="Agregar imagen"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg></button>
         </div>
         <div class="rail-separator"></div>
         <div class="tool-group">
@@ -87,6 +89,9 @@
     </main>
   </div>
   <div class="toast" id="toast" role="status"></div>
+  <input id="imageInput" type="file" accept="image/*" hidden>
+  <input id="projectFileInput" type="file" accept=".json,application/json" hidden>
+  <div class="modal-backdrop" id="projectsModal" hidden><section class="projects-modal" role="dialog" aria-modal="true" aria-labelledby="projectsTitle"><div class="modal-header"><div><span class="modal-kicker">LIG · ESPACIO DE TRABAJO</span><h2 id="projectsTitle">Tus proyectos</h2></div><button class="modal-close" id="closeProjects" aria-label="Cerrar">×</button></div><div class="project-modal-actions"><button class="button button-primary" id="newProjectBtn"><span>＋</span> Nuevo proyecto</button><button class="button button-subtle" id="importProjectBtn"><span>↑</span> Importar JSON</button><button class="button button-subtle" id="duplicateProjectBtn"><span>▣</span> Duplicar actual</button></div><div class="project-list" id="projectList"></div><p class="modal-note">Los cambios se guardan en este dispositivo. Puedes exportar un proyecto JSON para moverlo a otro equipo.</p></section></div>
   <div class="modal-backdrop" id="helpModal" hidden><div class="help-modal"><div class="modal-header"><div><span class="modal-kicker">LIG · GUÍA RÁPIDA</span><h2>Atajos para crear</h2></div><button class="modal-close" id="closeHelp" aria-label="Cerrar">×</button></div><div class="shortcut-list"><div><span>Pincel</span><kbd>B</kbd></div><div><span>Borrador</span><kbd>E</kbd></div><div><span>Línea</span><kbd>L</kbd></div><div><span>Rectángulo / Elipse</span><kbd>R / O</kbd></div><div><span>Reproducir / pausar</span><kbd>Espacio</kbd></div><div><span>Deshacer / rehacer</span><kbd>⌘ Z / ⇧ ⌘ Z</kbd></div><div><span>Nuevo fotograma</span><kbd>⌘ ↵</kbd></div></div><p class="modal-note">Dibuja en el lienzo y usa la línea de tiempo para dar vida a cada trazo.</p></div></div>
   <script type="module" src="app.js"></script>
 </body>
