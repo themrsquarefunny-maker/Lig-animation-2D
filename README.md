@@ -1,26 +1,45 @@
 # Lig — Estudio de animación 2D
 
-Prototipo inicial de una aplicación web de animación cuadro a cuadro, inspirada en la sencillez de herramientas como ToonSquid. Hecho con HTML, CSS y JavaScript nativos, sin dependencias ni proceso de compilación.
+Prototipo de una aplicación de animación 2D cuadro a cuadro, inspirado en la sencillez de herramientas como ToonSquid. La interfaz se adapta a pantallas pequeñas y puede probarse como web o instalarse en Android. Está construido con HTML, CSS, JavaScript, Vite y Capacitor.
 
-## Ejecutar localmente
-
-Desde la raíz del proyecto, inicia un servidor estático:
+## Probar en el navegador
 
 ```bash
-python3 -m http.server 4173 --bind 0.0.0.0
+npm ci
+npm run dev
 ```
 
-Abre `http://localhost:4173` en el navegador. También puedes servir la carpeta con cualquier servidor estático.
+Abre la dirección que indique Vite. También puedes ejecutar un servidor estático sobre los archivos del proyecto.
 
-## Funciones del prototipo
+## Probar en Android
 
-- Lienzo 16:9 con un ejercicio de animación de 8 fotogramas.
-- Dibujo libre, borrador, línea, rectángulo y elipse.
-- Selector de color, paleta rápida, grosor y opacidad.
-- Línea de tiempo con selección, creación, duplicado y eliminación de fotogramas.
-- Reproducción con velocidad ajustable y piel de cebolla.
-- Deshacer/rehacer, cuadrícula, zoom y atajos de teclado.
-- Exportación del fotograma actual como PNG y guardado del proyecto como JSON.
-- Guardado automático local en el navegador.
+Cada push a `main` o a una rama `arena/**`, cada pull request hacia `main` y cada ejecución manual generan un APK de depuración mediante [`.github/workflows/build.yml`](.github/workflows/build.yml).
 
-El proyecto guarda sus datos en el almacenamiento local del navegador. No se suben dibujos a ningún servidor.
+1. Abre la pestaña **Actions** del repositorio y selecciona **Build Android APK**.
+2. Entra al último resultado exitoso y descarga el artefacto **lig-android-debug-apk**.
+3. Descomprime el artefacto e instala `app-debug.apk` en el teléfono. Android puede pedir autorización para instalar aplicaciones desde esa fuente.
+
+El APK es una compilación de prueba (debug), no una versión firmada para Google Play. Los artefactos de Actions se conservan durante 14 días.
+
+Para compilar localmente se necesita Node.js 22, JDK 21 y Android SDK (API 35):
+
+```bash
+npm ci
+npm run android:sync
+cd android
+./gradlew assembleDebug
+```
+
+El APK quedará en `android/app/build/outputs/apk/debug/app-debug.apk`.
+
+## Funciones de la alpha
+
+- Biblioteca local de proyectos: crear, abrir, renombrar, duplicar, importar JSON y eliminar proyectos.
+- Guardado automático por proyecto en IndexedDB (con respaldo compatible) y migración de los proyectos locales del primer prototipo.
+- Lienzo 16:9 con ejercicio de animación de muestra; pincel, borrador, línea, rectángulo y elipse.
+- Importación de imágenes locales para colocarlas centradas en el fotograma actual.
+- Línea de tiempo para añadir, duplicar, seleccionar y eliminar fotogramas; reproducción, FPS y piel de cebolla.
+- Selector de color, grosor, opacidad, deshacer/rehacer, cuadrícula, zoom y atajos de teclado.
+- Exportación de fotogramas PNG y de proyectos JSON. En Android se abre la hoja de compartir del sistema para guardar o enviar archivos.
+
+Los proyectos y dibujos se guardan localmente en el dispositivo; no se suben a ningún servidor.
