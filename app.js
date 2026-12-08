@@ -32,6 +32,13 @@ import { Share } from '@capacitor/share';
   let color = '#26252b';
   let size = 5;
   let opacity = 1;
+  let brushTip = 'round';
+  let smoothing = 0.18;
+  let hue = 0;
+  let saturation = 0.15;
+  let brightness = 0.17;
+  let colorBeforePicker = '#26252b';
+  let colorRecents = [];
   let drawing = false;
   let startPoint = null;
   let previousPoint = null;
@@ -242,6 +249,7 @@ import { Share } from '@capacitor/share';
     project.fps = fps;
     project.current = current;
     project.frames = frames.map(frameData);
+    project.brush = { size, opacity, smoothing, tip: brushTip, color };
     project.updatedAt = Date.now();
   }
 
@@ -351,12 +359,107 @@ import { Share } from '@capacitor/share';
   }
 
   function updateBrushPreview() {
-    const diameter = Math.max(3, Math.min(32, size * 1.5));
-    $('#brushPreview').style.width = `${diameter}px`;
-    $('#brushPreview').style.height = `${diameter}px`;
-    $('#brushPreview').style.background = color;
-    $('#brushPreview').style.opacity = opacity;
+    const diameter = Math.max(3, Math.min(42, size * 1.5));
+    const previews = [$('#brushPreview'), $('#brushPreviewLarge')];
+    previews.forEach((element) => {
+      if (!element) return;
+      element.style.width = `${diameter}px`;
+      element.style.height = `${diameter}px`;
+      element.style.background = color;
+      element.style.opacity = opacity;
+      element.style.borderRadius = brushTip === 'round' ? '50%' : '2px';
+    });
+    const label = $('#brushPreviewSize');
+    if (label) label.textContent = `${size} px · ${Math.round(opacity * 100)}%`;
+    const sizeInput = $('#brushSize');
+    const modalSizeInput = $('#modalBrushSize');
+    const inspectorSizeInput = $('#thicknessRange');
+    if (sizeInput) sizeInput.value = size;
+    if (modalSizeInput) modalSizeInput.value = size;
+    if (inspectorSizeInput) inspectorSizeInput.value = size;
+    if ($('#sizeValue')) $('#sizeValue').textContent = `${size} px`;
+    if ($('#thicknessLabel')) $('#thicknessLabel').textContent = `${size} px`;
+    if ($('#modalSizeValue')) $('#modalSizeValue').textContent = `${size} px`;
+    if ($('#opacityRange')) $('#opacityRange').value = Math.round(opacity * 100);
+    if ($('#modalBrushOpacity')) $('#modalBrushOpacity').value = Math.round(opacity * 100);
+    if ($('#opacityValue')) $('#opacityValue').textContent = `${Math.round(opacity * 100)}%`;
+    if ($('#modalOpacityValue')) $('#modalOpacityValue').textContent = `${Math.round(opacity * 100)}%`;
+    if ($('#stabilizerRange')) $('#stabilizerRange').value = Math.round(smoothing * 100);
+    if ($('#stabilizerValue')) $('#stabilizerValue').textContent = `${Math.round(smoothing * 100)}%`;
+    $('#roundTipBtn')?.classList.toggle('active', brushTip === 'round');
+    $('#squareTipBtn')?.classList.toggle('active', brushTip === 'square');
+    if ($('#tipName')) $('#tipName').textContent = brushTip === 'round' ? 'Redonda' : 'Cuadrada';
   }
+
+  function openBrushSettings() {
+    updateBrushPreview();
+    $('#brushSettingsModal').hidden = false;
+  }
+  $('#closeBrushSettings').addEventListener('click', () => { $('#brushSettingsModal').hidden = true; });
+  $('#brushSettingsModal').addEventListener('click', (event) => {
+    if (event.target.id === 'brushSettingsModal') event.currentTarget.hidden = true;
+  });
+  $('#modalBrushSize').addEventListener('input', (event) => {
+    size = Number(event.target.value);
+    updateBrushPreview();
+    persist();
+  });
+  $('#modalBrushOpacity').addEventListener('input', (event) => {
+    opacity = Number(event.target.value) / 100;
+    updateBrushPreview();
+    persist();
+  });
+  $('#stabilizerRange').addEventListener('input', (event) => {
+    smoothing = Number(event.target.value) / 100;
+    updateBrushPreview();
+    persist();
+  });
+  $('#roundTipBtn').addEventListener('click', () => { brushTip = 'round'; updateBrushPreview(); persist(); });
+  $('#squareTipBtn').addEventListener('click', () => { brushTip = 'square'; updateBrushPreview(); persist(); });
+  const brushPresets = {
+    pencil: { size: 3, opacity: 0.74, smoothing: 0.34, tip: 'round' },
+    ink: { size: 5, opacity: 1, smoothing: 0.48, tip: 'round' },
+    marker: { size: 18, opacity: 0.52, smoothing: 0.08, tip: 'square' },
+  };
+  $('#brushPresets').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-preset]');
+    if (!button) return;
+    const preset = brushPresets[button.dataset.preset];
+    if (!preset) return;
+    size = preset.size;
+    opacity = preset.opacity;
+    smoothing = preset.smoothing;
+    brushTip = preset.tip;
+    $('#brushPresets').querySelectorAll('button').forEach((item) => item.classList.toggle('selected', item === button));
+    updateBrushPreview();
+    persist();
+  });
+  $('#openColorFromBrush').addEventListener('click', openColorPicker);
+  let brushHoldTimer = null;
+  let brushHoldTriggered = false;
+  const brushToolButton = document.querySelector('.tool[data-tool="brush"]');
+  brushToolButton.addEventListener('pointerdown', () => {
+    clearTimeout(brushHoldTimer);
+    brushHoldTriggered = false;
+    brushHoldTimer = setTimeout(() => {
+      brushHoldTriggered = true;
+      openBrushSettings();
+    }, 475);
+  });
+  brushToolButton.addEventListener('pointercancel', () => {
+    clearTimeout(brushHoldTimer);
+    if (brushHoldTriggered) setTimeout(() => { brushHoldTriggered = false; }, 700);
+  });
+  brushToolButton.addEventListener('pointerup', () => {
+    clearTimeout(brushHoldTimer);
+    if (brushHoldTriggered) setTimeout(() => { brushHoldTriggered = false; }, 700);
+  });
+  brushToolButton.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
+    brushHoldTriggered = true;
+    openBrushSettings();
+    setTimeout(() => { brushHoldTriggered = false; }, 700);
+  });
 
   function setTool(nextTool) {
     tool = nextTool;
@@ -379,7 +482,7 @@ import { Share } from '@capacitor/share';
 
   function setStrokeStyle(context) {
     context.lineWidth = size;
-    context.lineCap = 'round';
+    context.lineCap = tool === 'brush' && brushTip === 'square' ? 'butt' : 'round';
     context.lineJoin = 'round';
     context.strokeStyle = color;
     context.globalAlpha = opacity;
@@ -441,7 +544,11 @@ import { Share } from '@capacitor/share';
         ctx.globalAlpha = 1;
       }
       ctx.beginPath();
-      ctx.arc(startPoint.x, startPoint.y, size / 2, 0, Math.PI * 2);
+      if (tool === 'brush' && brushTip === 'square') {
+        ctx.rect(startPoint.x - size / 2, startPoint.y - size / 2, size, size);
+      } else {
+        ctx.arc(startPoint.x, startPoint.y, size / 2, 0, Math.PI * 2);
+      }
       if (tool === 'eraser') ctx.fill();
       else {
         ctx.fillStyle = color;
@@ -453,8 +560,13 @@ import { Share } from '@capacitor/share';
   });
   art.addEventListener('pointermove', (event) => {
     if (!drawing) return;
-    const location = point(event);
+    const rawLocation = point(event);
     if (tool === 'brush' || tool === 'eraser') {
+      const factor = tool === 'brush' ? smoothing * 0.82 : 0;
+      const location = {
+        x: previousPoint.x + (rawLocation.x - previousPoint.x) * (1 - factor),
+        y: previousPoint.y + (rawLocation.y - previousPoint.y) * (1 - factor),
+      };
       drawSegment(previousPoint, location);
       previousPoint = location;
     } else {
@@ -468,6 +580,9 @@ import { Share } from '@capacitor/share';
       renderShape(point(event));
       ctx.drawImage(preview, 0, 0);
       pctx.clearRect(0, 0, W, H);
+    } else {
+      const last = point(event);
+      if (Math.hypot(last.x - previousPoint.x, last.y - previousPoint.y) > 0.5) drawSegment(previousPoint, last);
     }
     // Keep the visible canvas and the frame model in sync; previously only the visible
     // canvas changed, so switching frames discarded the user's drawing.
@@ -480,40 +595,191 @@ import { Share } from '@capacitor/share';
   art.addEventListener('pointercancel', endDraw);
 
   document.querySelectorAll('.tool[data-tool]').forEach((button) => {
-    button.addEventListener('click', () => setTool(button.dataset.tool));
+    button.addEventListener('click', () => {
+      if (button.dataset.tool === 'brush' && brushHoldTriggered) {
+        brushHoldTriggered = false;
+        return;
+      }
+      setTool(button.dataset.tool);
+    });
   });
   $('#brushSize').addEventListener('input', (event) => {
     size = Number(event.target.value);
-    $('#sizeValue').textContent = `${size} px`;
-    $('#thicknessRange').value = size;
-    $('#thicknessLabel').textContent = `${size} px`;
     updateBrushPreview();
+    persist();
   });
   $('#thicknessRange').addEventListener('input', (event) => {
-    $('#brushSize').value = event.target.value;
-    $('#brushSize').dispatchEvent(new Event('input'));
+    size = Number(event.target.value);
+    updateBrushPreview();
+    persist();
   });
   $('#opacityRange').addEventListener('input', (event) => {
     opacity = Number(event.target.value) / 100;
-    $('#opacityValue').textContent = `${event.target.value}%`;
     updateBrushPreview();
+    persist();
   });
-  function updateColor(value) {
-    color = value;
-    $('#colorPicker').value = value;
-    $('#hexValue').textContent = value.toUpperCase();
-    $('#colorSwatch span').style.background = value;
-    updateBrushPreview();
+  function hexToHsv(hex) {
+    const value = hex.replace('#', '');
+    const r = parseInt(value.slice(0, 2), 16) / 255;
+    const g = parseInt(value.slice(2, 4), 16) / 255;
+    const b = parseInt(value.slice(4, 6), 16) / 255;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const delta = max - min;
+    let h = 0;
+    if (delta) {
+      if (max === r) h = 60 * (((g - b) / delta) % 6);
+      else if (max === g) h = 60 * ((b - r) / delta + 2);
+      else h = 60 * ((r - g) / delta + 4);
+    }
+    if (h < 0) h += 360;
+    return { h, s: max === 0 ? 0 : delta / max, v: max };
   }
-  $('#colorSwatch').addEventListener('click', () => $('#colorPicker').click());
-  $('#colorPicker').addEventListener('input', (event) => updateColor(event.target.value));
+  function hsvToHex(h, s, v) {
+    const chroma = v * s;
+    const section = (((h % 360) + 360) % 360) / 60;
+    const x = chroma * (1 - Math.abs((section % 2) - 1));
+    const m = v - chroma;
+    let rgb;
+    if (section < 1) rgb = [chroma, x, 0];
+    else if (section < 2) rgb = [x, chroma, 0];
+    else if (section < 3) rgb = [0, chroma, x];
+    else if (section < 4) rgb = [0, x, chroma];
+    else if (section < 5) rgb = [x, 0, chroma];
+    else rgb = [chroma, 0, x];
+    return `#${rgb.map((channel) => Math.round((channel + m) * 255).toString(16).padStart(2, '0')).join('')}`;
+  }
+  function rememberColor(value) {
+    colorRecents = [value.toLowerCase(), ...colorRecents.filter((item) => item.toLowerCase() !== value.toLowerCase())].slice(0, 10);
+    try { localStorage.setItem('lig-color-recents', JSON.stringify(colorRecents)); } catch (error) { /* optional convenience */ }
+    renderColorRecents();
+    persist();
+  }
+  function updateColor(value, remember = false, preserveHsv = false) {
+    if (!/^#[0-9a-f]{6}$/i.test(value)) return;
+    color = value.toLowerCase();
+    if (!preserveHsv) {
+      const hsv = hexToHsv(color);
+      if (hsv.s > 0) hue = hsv.h;
+      saturation = hsv.s;
+      brightness = hsv.v;
+    }
+    $('#colorPicker').value = color;
+    $('#hexValue').textContent = color.toUpperCase();
+    $('#hexInput').value = color.toUpperCase();
+    $('#colorSwatch span').style.background = color;
+    $('#selectedColorChip').style.background = color;
+    updateBrushPreview();
+    if (!$('#colorModal').hidden) drawSaturationValue();
+    if (remember) rememberColor(color);
+  }
+  function drawSaturationValue() {
+    const canvas = $('#svCanvas');
+    const context = canvas.getContext('2d');
+    const width = canvas.width;
+    const height = canvas.height;
+    context.clearRect(0, 0, width, height);
+    context.fillStyle = `hsl(${hue}, 100%, 50%)`;
+    context.fillRect(0, 0, width, height);
+    const white = context.createLinearGradient(0, 0, width, 0);
+    white.addColorStop(0, '#fff');
+    white.addColorStop(1, 'rgba(255,255,255,0)');
+    context.fillStyle = white;
+    context.fillRect(0, 0, width, height);
+    const black = context.createLinearGradient(0, 0, 0, height);
+    black.addColorStop(0, 'rgba(0,0,0,0)');
+    black.addColorStop(1, '#000');
+    context.fillStyle = black;
+    context.fillRect(0, 0, width, height);
+    $('#svCursor').style.left = `${saturation * 100}%`;
+    $('#svCursor').style.top = `${(1 - brightness) * 100}%`;
+    $('#hueRange').value = Math.round(hue);
+  }
+  function applyHsv(commit = false) {
+    updateColor(hsvToHex(hue, saturation, brightness), false, true);
+    drawSaturationValue();
+    if (commit) rememberColor(color);
+  }
+  function openColorPicker() {
+    colorBeforePicker = color;
+    $('#colorModal').hidden = false;
+    $('#hexInput').value = color.toUpperCase();
+    drawSaturationValue();
+    renderColorRecents();
+  }
+  function closeColorPicker(restore = false) {
+    if (restore) updateColor(colorBeforePicker);
+    $('#colorModal').hidden = true;
+  }
+  function renderColorRecents() {
+    const container = $('#colorRecents');
+    if (!container) return;
+    container.innerHTML = '';
+    colorRecents.forEach((value) => {
+      const swatch = document.createElement('button');
+      swatch.type = 'button';
+      swatch.style.setProperty('--swatch', value);
+      swatch.title = value.toUpperCase();
+      swatch.setAttribute('aria-label', value.toUpperCase());
+      swatch.addEventListener('click', () => updateColor(value, true));
+      container.appendChild(swatch);
+    });
+  }
+  $('#colorSwatch').addEventListener('click', openColorPicker);
+  $('#colorPicker').addEventListener('input', (event) => updateColor(event.target.value, true));
+  $('#nativeColorButton').addEventListener('click', () => $('#colorPicker').click());
   $('#swatches').addEventListener('click', (event) => {
     const swatch = event.target.closest('button');
-    if (swatch) updateColor(getComputedStyle(swatch).getPropertyValue('--swatch').trim());
+    if (swatch) updateColor(getComputedStyle(swatch).getPropertyValue('--swatch').trim(), true);
+  });
+  $('#brushColorSwatches').addEventListener('click', (event) => {
+    const swatch = event.target.closest('button');
+    if (swatch) updateColor(getComputedStyle(swatch).getPropertyValue('--swatch').trim(), true);
+  });
+  $('#colorPaletteLarge').addEventListener('click', (event) => {
+    const swatch = event.target.closest('button');
+    if (swatch) updateColor(getComputedStyle(swatch).getPropertyValue('--swatch').trim(), true);
   });
   $('#randomColorBtn').addEventListener('click', () => {
     const colors = ['#f46b55', '#f2b84b', '#65b99a', '#6091e8', '#9b75db', '#e787ab'];
-    updateColor(colors[Math.floor(Math.random() * colors.length)]);
+    updateColor(colors[Math.floor(Math.random() * colors.length)], true);
+  });
+  $('#svCanvas').addEventListener('pointerdown', (event) => {
+    $('#svCanvas').setPointerCapture(event.pointerId);
+    updateSaturationValue(event);
+  });
+  $('#svCanvas').addEventListener('pointermove', (event) => {
+    if (event.buttons || event.pressure > 0) updateSaturationValue(event);
+  });
+  $('#svCanvas').addEventListener('pointerup', () => rememberColor(color));
+  $('#svCanvas').addEventListener('pointercancel', () => rememberColor(color));
+  function updateSaturationValue(event) {
+    const rect = $('#svCanvas').getBoundingClientRect();
+    saturation = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+    brightness = 1 - Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+    applyHsv();
+  }
+  $('#hueRange').addEventListener('input', (event) => {
+    hue = Number(event.target.value);
+    applyHsv();
+  });
+  $('#hueRange').addEventListener('change', () => rememberColor(color));
+  $('#hexInput').addEventListener('input', (event) => {
+    let value = event.target.value.trim();
+    if (/^[0-9a-f]{6}$/i.test(value)) value = `#${value}`;
+    if (/^#[0-9a-f]{6}$/i.test(value)) updateColor(value);
+  });
+  $('#hexInput').addEventListener('change', () => rememberColor(color));
+  $('#applyColor').addEventListener('click', () => closeColorPicker());
+  $('#cancelColor').addEventListener('click', () => closeColorPicker(true));
+  $('#closeColorModal').addEventListener('click', () => closeColorPicker(true));
+  $('#colorModal').addEventListener('click', (event) => {
+    if (event.target.id === 'colorModal') closeColorPicker(true);
+  });
+  $('#clearRecentColors').addEventListener('click', () => {
+    colorRecents = [];
+    try { localStorage.removeItem('lig-color-recents'); } catch (error) { /* optional convenience */ }
+    renderColorRecents();
   });
 
   $('#addFrameBtn').addEventListener('click', () => {
@@ -662,7 +928,7 @@ import { Share } from '@capacitor/share';
   function currentProjectFile() {
     return {
       format: 'lig-animation-project', version: 1, id: activeProjectId, name: projectName,
-      width: W, height: H, fps, current, frames: frames.map(frameData),
+      width: W, height: H, fps, current, brush: { size, opacity, smoothing, tip: brushTip, color }, frames: frames.map(frameData),
     };
   }
   $('#saveProjectBtn').addEventListener('click', async () => {
@@ -689,9 +955,20 @@ import { Share } from '@capacitor/share';
     }
   });
 
+  function defaultBrushSettings() {
+    return { size: 5, opacity: 1, smoothing: 0.18, tip: 'round', color: '#26252b' };
+  }
+  function applyProjectBrush(settings = {}) {
+    size = Math.max(1, Math.min(80, Number(settings.size) || 5));
+    opacity = Math.max(0.01, Math.min(1, Number(settings.opacity) || 1));
+    smoothing = Math.max(0, Math.min(0.8, Number(settings.smoothing ?? 0.18)));
+    brushTip = settings.tip === 'square' ? 'square' : 'round';
+    updateColor(/^#[0-9a-f]{6}$/i.test(settings.color || '') ? settings.color : '#26252b');
+    updateBrushPreview();
+  }
   function newProjectRecord(name, frameCanvases = [blankFrame()], projectFps = 12) {
     return {
-      id: createId(), name, fps: projectFps, current: 0,
+      id: createId(), name, fps: projectFps, current: 0, brush: defaultBrushSettings(),
       frames: frameCanvases.map(frameData), updatedAt: Date.now(),
     };
   }
@@ -772,6 +1049,7 @@ import { Share } from '@capacitor/share';
     fps = Number(record.fps) || 12;
     frames = incoming.length ? incoming : [blankFrame()];
     current = Math.max(0, Math.min(Number(record.current) || 0, frames.length - 1));
+    applyProjectBrush(record.brush);
     undoStack = [];
     redoStack = [];
     $('#projectName').textContent = projectName;
@@ -863,6 +1141,7 @@ import { Share } from '@capacitor/share';
       const imported = {
         id: createId(), name: `${data.name || file.name.replace(/\.json$/i, '')} (importado)`,
         fps: Number(data.fps) || 12, current: Math.min(Number(data.current) || 0, data.frames.length - 1),
+        brush: { ...defaultBrushSettings(), ...(data.brush || {}) },
         frames: data.frames, updatedAt: Date.now(),
       };
       projects.push(imported);
@@ -956,6 +1235,7 @@ import { Share } from '@capacitor/share';
       name: typeof project.name === 'string' && project.name.trim() ? project.name : 'Sin título',
       fps: Number(project.fps) || 12,
       current: Number(project.current) || 0,
+      brush: { ...defaultBrushSettings(), ...(project.brush || {}) },
       frames: Array.isArray(project.frames) ? project.frames : [],
       updatedAt: Number(project.updatedAt) || Date.now(),
     };
@@ -986,6 +1266,12 @@ import { Share } from '@capacitor/share';
     const record = activeRecord();
     projectName = record.name;
     fps = Number(record.fps) || 12;
+    applyProjectBrush(record.brush);
+    try {
+      const savedRecents = JSON.parse(localStorage.getItem('lig-color-recents') || '[]');
+      colorRecents = Array.isArray(savedRecents) ? savedRecents.filter((item) => /^#[0-9a-f]{6}$/i.test(item)).slice(0, 10) : [];
+    } catch (error) { colorRecents = []; }
+    renderColorRecents();
     frames = await Promise.all((record.frames || []).map(restoreData));
     if (!frames.length) frames = [blankFrame()];
     current = Math.max(0, Math.min(Number(record.current) || 0, frames.length - 1));
