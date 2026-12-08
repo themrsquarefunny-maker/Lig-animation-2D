@@ -46,6 +46,19 @@ import { Share } from '@capacitor/share';
   let isPlaying = false;
   let playTimer = null;
   let zoom = 1;
+  let cameraRotation = 0;
+  let panX = 0;
+  let panY = 0;
+  let navigationMode = false;
+  let activePointers = new Map();
+  let gestureMode = 'none';
+  let gestureBaseline = null;
+  let navigationStart = null;
+  let drawPointerId = null;
+  let strokeFrameSnapshot = null;
+  let undoStackBeforeStroke = [];
+  let redoStackBeforeStroke = [];
+  let gestureHideTimer = null;
   let spaceDown = false;
   let undoStack = [];
   let redoStack = [];
@@ -475,9 +488,26 @@ import { Share } from '@capacitor/share';
     art.style.cursor = tool === 'eraser' ? 'cell' : 'crosshair';
   }
 
+  function cameraCenterOnScreen() {
+    const wrapRect = $('#stageWrap').getBoundingClientRect();
+    const stage = $('#canvasStage');
+    return {
+      x: wrapRect.left + stage.offsetLeft + stage.offsetWidth / 2,
+      y: wrapRect.top + stage.offsetTop + stage.offsetHeight / 2,
+    };
+  }
   function point(event) {
-    const rect = art.getBoundingClientRect();
-    return { x: ((event.clientX - rect.left) / rect.width) * W, y: ((event.clientY - rect.top) / rect.height) * H };
+    const center = cameraCenterOnScreen();
+    const dx = event.clientX - (center.x + panX);
+    const dy = event.clientY - (center.y + panY);
+    const radians = cameraRotation * Math.PI / 180;
+    const localX = (dx * Math.cos(radians) + dy * Math.sin(radians)) / zoom;
+    const localY = (-dx * Math.sin(radians) + dy * Math.cos(radians)) / zoom;
+    const stage = $('#canvasStage');
+    return {
+      x: (localX + stage.offsetWidth / 2) / stage.offsetWidth * W,
+      y: (localY + stage.offsetHeight / 2) / stage.offsetHeight * H,
+    };
   }
 
   function setStrokeStyle(context) {
@@ -529,13 +559,104 @@ import { Share } from '@capacitor/share';
     frameContext.drawImage(art, 0, 0);
   }
 
-  art.addEventListener('pointerdown', (event) => {
-    if (isPlaying) return;
-    art.setPointerCapture(event.pointerId);
+  function showGestureHud(message, timeout = 0) {
+    const hud = $('#gestureHud');
+    $('#gestureHudText').textContent = message;
+    hud.classList.add('visible');
+    clearTimeout(gestureHideTimer);
+    if (timeout) gestureHideTimer = setTimeout(() => hud.classList.remove('visible'), timeout);
+  }
+  function rotationLabel() {
+    const rounded = Math.round(cameraRotation);
+    return `${Object.is(rounded, -0) ? 0 : rounded}°`;
+  }
+  function applyCameraView() {
+    const stage = $('#canvasStage');
+    stage.style.transform = `translate3d(${panX}px, ${panY}px, 0) scale(${zoom}) rotate(${cameraRotation}deg)`;
+    $('#zoomValue').textContent = `${Math.round(zoom * 100)}%`;
+    $('#rotationValue').textContent = rotationLabel();
+    const navigating = navigationMode || gestureMode === 'pan' || gestureMode === 'pinch';
+    stage.classList.toggle('navigating', navigating);
+    $('#stageWrap').classList.toggle('navigation-mode', navigating);
+    art.style.cursor = gestureMode === 'pan' || gestureMode === 'pinch' ? 'grabbing' : navigationMode ? 'grab' : 'crosshair';
+  }
+  function setNavigationMode(enabled) {
+    navigationMode = enabled;
+    $('#handTool').classList.toggle('active', navigationMode);
+    applyCameraView();
+    if (navigationMode) showGestureHud('MOVER · arrastra con un dedo o usa dos dedos para zoom y rotación');
+    else if (gestureMode === 'none') $('#gestureHud').classList.remove('visible');
+  }
+  $('#handTool').addEventListener('click', () => setNavigationMode(!navigationMode));
+
+  function gestureMetrics() {
+    const points = [...activePointers.values()].slice(0, 2);
+    if (points.length < 2) return null;
+    return {
+      center: { x: (points[0].x + points[1].x) / 2, y: (points[0].y + points[1].y) / 2 },
+      distance: Math.max(1, Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y)),
+      angle: Math.atan2(points[1].y - points[0].y, points[1].x - points[0].x),
+    };
+  }
+  function beginPinchGesture() {
+    if (gestureMode === 'pinch') return;
+    if (drawing && strokeFrameSnapshot) {
+      frames[current] = strokeFrameSnapshot;
+      undoStack = undoStackBeforeStroke;
+      redoStack = redoStackBeforeStroke;
+      drawing = false;
+      drawPointerId = null;
+      pctx.clearRect(0, 0, W, H);
+      drawMain();
+    }
+    const metrics = gestureMetrics();
+    if (!metrics) return;
+    const screenCenter = cameraCenterOnScreen();
+    const startDx = metrics.center.x - (screenCenter.x + panX);
+    const startDy = metrics.center.y - (screenCenter.y + panY);
+    const angle = cameraRotation * Math.PI / 180;
+    const anchor = {
+      x: (startDx * Math.cos(angle) + startDy * Math.sin(angle)) / zoom,
+      y: (-startDx * Math.sin(angle) + startDy * Math.cos(angle)) / zoom,
+    };
+    gestureBaseline = {
+      ...metrics, zoom, rotation: cameraRotation, panX, panY, anchor,
+    };
+    gestureMode = 'pinch';
+    navigationStart = null;
+    showGestureHud(`VISTA · ${Math.round(zoom * 100)}% · ${rotationLabel()}`);
+    applyCameraView();
+  }
+  function updatePinchGesture() {
+    if (!gestureBaseline) return;
+    const metrics = gestureMetrics();
+    if (!metrics) return;
+    const distanceRatio = metrics.distance / gestureBaseline.distance;
+    zoom = Math.max(0.2, Math.min(8, gestureBaseline.zoom * distanceRatio));
+    let angleDelta = metrics.angle - gestureBaseline.angle;
+    while (angleDelta > Math.PI) angleDelta -= Math.PI * 2;
+    while (angleDelta < -Math.PI) angleDelta += Math.PI * 2;
+    cameraRotation = gestureBaseline.rotation + angleDelta * 180 / Math.PI;
+    const screenCenter = cameraCenterOnScreen();
+    const rotatedAnchorX = Math.cos(cameraRotation * Math.PI / 180) * gestureBaseline.anchor.x
+      - Math.sin(cameraRotation * Math.PI / 180) * gestureBaseline.anchor.y;
+    const rotatedAnchorY = Math.sin(cameraRotation * Math.PI / 180) * gestureBaseline.anchor.x
+      + Math.cos(cameraRotation * Math.PI / 180) * gestureBaseline.anchor.y;
+    panX = metrics.center.x - screenCenter.x - zoom * rotatedAnchorX;
+    panY = metrics.center.y - screenCenter.y - zoom * rotatedAnchorY;
+    applyCameraView();
+    showGestureHud(`VISTA · ${Math.round(zoom * 100)}% · ${rotationLabel()}`);
+  }
+  function beginDrawing(event) {
     drawing = true;
+    drawPointerId = event.pointerId;
+    strokeFrameSnapshot = makeCanvas();
+    strokeFrameSnapshot.getContext('2d').drawImage(frames[current], 0, 0);
+    undoStackBeforeStroke = undoStack.slice();
+    redoStackBeforeStroke = redoStack.slice();
+    pushHistory();
     startPoint = point(event);
     previousPoint = startPoint;
-    pushHistory();
     if (tool === 'brush' || tool === 'eraser') {
       ctx.save();
       setStrokeStyle(ctx);
@@ -557,9 +678,39 @@ import { Share } from '@capacitor/share';
       }
       ctx.restore();
     }
+  }
+  art.addEventListener('pointerdown', (event) => {
+    if (isPlaying) return;
+    art.setPointerCapture(event.pointerId);
+    activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (activePointers.size >= 2) {
+      beginPinchGesture();
+      return;
+    }
+    if (navigationMode) {
+      gestureMode = 'pan';
+      navigationStart = { x: event.clientX, y: event.clientY, panX, panY };
+      showGestureHud('MOVER · arrastra para desplazar el lienzo');
+      applyCameraView();
+      return;
+    }
+    gestureMode = 'draw';
+    beginDrawing(event);
   });
   art.addEventListener('pointermove', (event) => {
-    if (!drawing) return;
+    if (activePointers.has(event.pointerId)) activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (activePointers.size >= 2) {
+      if (gestureMode !== 'pinch') beginPinchGesture();
+      updatePinchGesture();
+      return;
+    }
+    if (gestureMode === 'pan' && navigationStart && activePointers.has(event.pointerId)) {
+      panX = navigationStart.panX + event.clientX - navigationStart.x;
+      panY = navigationStart.panY + event.clientY - navigationStart.y;
+      applyCameraView();
+      return;
+    }
+    if (!drawing || drawPointerId !== event.pointerId) return;
     const rawLocation = point(event);
     if (tool === 'brush' || tool === 'eraser') {
       const factor = tool === 'brush' ? smoothing * 0.82 : 0;
@@ -570,12 +721,13 @@ import { Share } from '@capacitor/share';
       drawSegment(previousPoint, location);
       previousPoint = location;
     } else {
-      renderShape(location);
+      renderShape(rawLocation);
     }
   });
   function endDraw(event) {
-    if (!drawing) return;
+    if (!drawing || drawPointerId !== event.pointerId) return;
     drawing = false;
+    drawPointerId = null;
     if (['line', 'rectangle', 'ellipse'].includes(tool)) {
       renderShape(point(event));
       ctx.drawImage(preview, 0, 0);
@@ -584,15 +736,45 @@ import { Share } from '@capacitor/share';
       const last = point(event);
       if (Math.hypot(last.x - previousPoint.x, last.y - previousPoint.y) > 0.5) drawSegment(previousPoint, last);
     }
-    // Keep the visible canvas and the frame model in sync; previously only the visible
-    // canvas changed, so switching frames discarded the user's drawing.
     commitCanvasToCurrentFrame();
     drawOnion();
     syncFrameData();
     persist();
+    strokeFrameSnapshot = null;
+    gestureMode = 'none';
+    applyCameraView();
   }
-  art.addEventListener('pointerup', endDraw);
-  art.addEventListener('pointercancel', endDraw);
+  function endPointer(event) {
+    const wasPinching = gestureMode === 'pinch';
+    activePointers.delete(event.pointerId);
+    if (wasPinching) {
+      if (activePointers.size < 2) {
+        gestureMode = 'none';
+        gestureBaseline = null;
+        activePointers.clear();
+        drawPointerId = null;
+        drawing = false;
+        applyCameraView();
+        showGestureHud(`VISTA · ${Math.round(zoom * 100)}% · ${rotationLabel()}`, 1100);
+      }
+      return;
+    }
+    if (gestureMode === 'pan') {
+      if (activePointers.size === 0) {
+        gestureMode = 'none';
+        navigationStart = null;
+        applyCameraView();
+        showGestureHud(`MODO NAVEGACIÓN · ${Math.round(zoom * 100)}% · ${rotationLabel()}`, 1100);
+      }
+      return;
+    }
+    if (drawing && drawPointerId === event.pointerId) endDraw(event);
+    activePointers.delete(event.pointerId);
+    if (activePointers.size === 0) gestureMode = 'none';
+  }
+  art.addEventListener('pointerup', endPointer);
+  art.addEventListener('pointercancel', endPointer);
+  $('#stageWrap').addEventListener('dblclick', () => resetCameraView());
 
   document.querySelectorAll('.tool[data-tool]').forEach((button) => {
     button.addEventListener('click', () => {
@@ -890,15 +1072,6 @@ import { Share } from '@capacitor/share';
     startPlaybackTimer();
   }
   $('#playBtn').addEventListener('click', togglePlayback);
-  $('#zoomIn').addEventListener('click', () => setZoom(zoom + 0.1));
-  $('#zoomOut').addEventListener('click', () => setZoom(zoom - 0.1));
-  $('#fitCanvas').addEventListener('click', () => setZoom(1));
-  function setZoom(value) {
-    zoom = Math.max(0.6, Math.min(1.5, value));
-    art.parentElement.style.width = `${Math.min(98, 76 * zoom)}%`;
-    $('#zoomValue').textContent = `${Math.round(zoom * 100)}%`;
-  }
-
   function safeFileName(value) {
     return value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
       .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
@@ -988,12 +1161,25 @@ import { Share } from '@capacitor/share';
       const main = document.createElement('button');
       main.className = 'project-card-main';
       main.type = 'button';
+      const preview = document.createElement('span');
+      preview.className = 'project-card-preview';
+      const image = document.createElement('img');
+      image.alt = '';
+      image.loading = 'lazy';
+      const projectFrameIndex = Math.min(Number(project.current) || 0, Math.max(0, (project.frames?.length || 1) - 1));
+      const previewData = project.id === activeProjectId && frames[current]
+        ? frameData(frames[current]) : project.frames?.[projectFrameIndex];
+      if (previewData) image.src = previewData;
+      preview.appendChild(image);
+      const details = document.createElement('span');
+      details.className = 'project-card-details';
       const title = document.createElement('strong');
       title.textContent = project.name;
       const meta = document.createElement('span');
       const frameCount = project.id === activeProjectId ? frames.length : (project.frames?.length || 1);
       meta.textContent = `${frameCount} ${frameCount === 1 ? 'fotograma' : 'fotogramas'} · ${project.id === activeProjectId ? 'Abierto' : `${project.fps || 12} fps`}`;
-      main.append(title, meta);
+      details.append(title, meta);
+      main.append(preview, details);
       main.addEventListener('click', () => activateProject(project.id));
       const actions = document.createElement('div');
       actions.className = 'project-card-actions';
@@ -1028,10 +1214,23 @@ import { Share } from '@capacitor/share';
     $('#projectsModal').hidden = false;
   }
   $('#openProjectsBtn').addEventListener('click', openProjects);
-  $('#closeProjects').addEventListener('click', () => { $('#projectsModal').hidden = true; });
-  $('#projectsModal').addEventListener('click', (event) => {
-    if (event.target.id === 'projectsModal') event.currentTarget.hidden = true;
+  $('#projectSettingsBtn').addEventListener('click', () => {
+    $('#settingsProjectName').textContent = projectName;
+    $('#projectSettingsModal').hidden = false;
   });
+  $('#closeProjectSettings').addEventListener('click', () => { $('#projectSettingsModal').hidden = true; });
+  $('#projectSettingsModal').addEventListener('click', (event) => {
+    if (event.target.id === 'projectSettingsModal') event.currentTarget.hidden = true;
+  });
+  function leaveProject() {
+    persist();
+    if (isPlaying) stopPlayback();
+    $('#projectSettingsModal').hidden = true;
+    openProjects();
+  }
+  $('#leaveProjectBtn').addEventListener('click', leaveProject);
+  $('#changeProjectBtn').addEventListener('click', leaveProject);
+  $('#closeProjects').addEventListener('click', () => { $('#projectsModal').hidden = true; });
   async function activateProject(id) {
     const record = projects.find((project) => project.id === id);
     if (!record) return;
@@ -1053,12 +1252,15 @@ import { Share } from '@capacitor/share';
     undoStack = [];
     redoStack = [];
     $('#projectName').textContent = projectName;
+    $('#settingsProjectName').textContent = projectName;
     $('.info-card strong').textContent = projectName;
+    setNavigationMode(false);
     setFpsDisplay();
     drawMain();
     syncFrameData();
     renderProjectList();
     $('#projectsModal').hidden = true;
+    resetCameraView();
     persist();
   }
   function setFpsDisplay() {
@@ -1119,6 +1321,7 @@ import { Share } from '@capacitor/share';
     if (id === activeProjectId) {
       projectName = record.name;
       $('#projectName').textContent = projectName;
+      $('#settingsProjectName').textContent = projectName;
       $('.info-card strong').textContent = projectName;
     }
     persist();
@@ -1155,13 +1358,21 @@ import { Share } from '@capacitor/share';
   });
 
   function setZoom(value) {
-    zoom = Math.max(0.6, Math.min(1.5, value));
-    art.parentElement.style.width = `${Math.min(98, 76 * zoom)}%`;
-    $('#zoomValue').textContent = `${Math.round(zoom * 100)}%`;
+    zoom = Math.max(0.2, Math.min(8, value));
+    applyCameraView();
+    showGestureHud(`VISTA · ${Math.round(zoom * 100)}% · ${rotationLabel()}`, 1200);
   }
-  $('#zoomIn').addEventListener('click', () => setZoom(zoom + 0.1));
-  $('#zoomOut').addEventListener('click', () => setZoom(zoom - 0.1));
-  $('#fitCanvas').addEventListener('click', () => setZoom(1));
+  function resetCameraView() {
+    zoom = 1;
+    cameraRotation = 0;
+    panX = 0;
+    panY = 0;
+    applyCameraView();
+    showGestureHud('VISTA RESTABLECIDA · 100% · 0°', 1000);
+  }
+  $('#zoomIn').addEventListener('click', () => setZoom(zoom * 1.2));
+  $('#zoomOut').addEventListener('click', () => setZoom(zoom / 1.2));
+  $('#fitCanvas').addEventListener('click', resetCameraView);
 
   $('#helpBtn').addEventListener('click', () => { $('#helpModal').hidden = false; });
   $('#closeHelp').addEventListener('click', () => { $('#helpModal').hidden = true; });
@@ -1193,6 +1404,9 @@ import { Share } from '@capacitor/share';
     if (event.key === 'Escape') {
       $('#helpModal').hidden = true;
       $('#projectsModal').hidden = true;
+      $('#projectSettingsModal').hidden = true;
+      $('#brushSettingsModal').hidden = true;
+      if (!$('#colorModal').hidden) closeColorPicker(true);
     }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
       event.preventDefault();
@@ -1224,6 +1438,7 @@ import { Share } from '@capacitor/share';
     if (key === 'l') setTool('line');
     if (key === 'r') setTool('rectangle');
     if (key === 'o') setTool('ellipse');
+    if (key === 'v') setNavigationMode(!navigationMode);
   });
   document.addEventListener('keyup', (event) => {
     if (event.code === 'Space') spaceDown = false;
@@ -1276,11 +1491,14 @@ import { Share } from '@capacitor/share';
     if (!frames.length) frames = [blankFrame()];
     current = Math.max(0, Math.min(Number(record.current) || 0, frames.length - 1));
     $('#projectName').textContent = projectName;
+    $('#settingsProjectName').textContent = projectName;
     $('.info-card strong').textContent = projectName;
     setFpsDisplay();
+    resetCameraView();
     drawMain();
     syncFrameData();
     persist();
+    openProjects();
   }
 
   init();
