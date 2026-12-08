@@ -182,13 +182,17 @@ import { Share } from '@capacitor/share';
     if (!('indexedDB' in window)) return Promise.resolve(null);
     if (databasePromise) return databasePromise;
     databasePromise = new Promise((resolve) => {
-      const request = indexedDB.open('lig-animation-projects', 1);
-      request.onupgradeneeded = () => {
-        if (!request.result.objectStoreNames.contains('library')) request.result.createObjectStore('library');
-      };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => resolve(null);
-      request.onblocked = () => resolve(null);
+      try {
+        const request = indexedDB.open('lig-animation-projects', 1);
+        request.onupgradeneeded = () => {
+          if (!request.result.objectStoreNames.contains('library')) request.result.createObjectStore('library');
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => resolve(null);
+        request.onblocked = () => resolve(null);
+      } catch (error) {
+        resolve(null);
+      }
     });
     return databasePromise;
   }
@@ -582,11 +586,21 @@ import { Share } from '@capacitor/share';
     const enabled = $('#canvasGrid').classList.toggle('visible');
     event.currentTarget.classList.toggle('active', enabled);
   });
+  function playbackTick() {
+    current = (current + 1) % frames.length;
+    drawMain();
+    syncFrameData();
+  }
+  function startPlaybackTimer() {
+    clearInterval(playTimer);
+    playTimer = setInterval(playbackTick, 1000 / fps);
+  }
   function setFps(value) {
     fps = value;
     $('#fpsLabel').textContent = value;
     $('#fpsMetric').innerHTML = `${value} <small>fps</small>`;
     $('#fpsControl').innerHTML = `${value} fps <span>⌄</span>`;
+    if (isPlaying) startPlaybackTimer();
     syncFrameData();
     persist();
   }
@@ -607,11 +621,7 @@ import { Share } from '@capacitor/share';
     }
     isPlaying = true;
     syncFrameData();
-    playTimer = setInterval(() => {
-      current = (current + 1) % frames.length;
-      drawMain();
-      syncFrameData();
-    }, 1000 / fps);
+    startPlaybackTimer();
   }
   $('#playBtn').addEventListener('click', togglePlayback);
   $('#zoomIn').addEventListener('click', () => setZoom(zoom + 0.1));
@@ -735,6 +745,7 @@ import { Share } from '@capacitor/share';
     });
   }
   function openProjects() {
+    if (isPlaying) stopPlayback();
     persist();
     renderProjectList();
     $('#projectsModal').hidden = false;
@@ -914,6 +925,11 @@ import { Share } from '@capacitor/share';
       $('#addFrameBtn').click();
       return;
     }
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'o') {
+      event.preventDefault();
+      openProjects();
+      return;
+    }
     if (event.code === 'Space') {
       event.preventDefault();
       if (!spaceDown) {
@@ -925,6 +941,7 @@ import { Share } from '@capacitor/share';
     const key = event.key.toLowerCase();
     if (key === 'b') setTool('brush');
     if (key === 'e') setTool('eraser');
+    if (key === 'i') $('#imageInput').click();
     if (key === 'l') setTool('line');
     if (key === 'r') setTool('rectangle');
     if (key === 'o') setTool('ellipse');
