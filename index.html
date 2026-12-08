@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#101116" />
+  <title>Lig — Estudio de animación 2D</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-wrap">
+        <a class="brand" href="#" aria-label="Lig inicio"><span class="brand-mark">L</span><span>lig<span class="brand-dot">.</span></span></a>
+        <span class="top-divider"></span>
+        <div class="project-name"><span class="project-eyebrow">PROYECTO</span><strong id="projectName">Pequeño salto</strong><span class="save-state"><i></i> Guardado</span></div>
+      </div>
+      <div class="top-actions">
+        <button class="icon-button undo-button" id="undoBtn" title="Deshacer (Ctrl+Z)" aria-label="Deshacer"><svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5M4 9h9a7 7 0 0 1 0 14h-1"/></svg></button>
+        <button class="icon-button" id="redoBtn" title="Rehacer (Ctrl+Shift+Z)" aria-label="Rehacer"><svg viewBox="0 0 24 24"><path d="m15 14 5-5-5-5m5 5h-9a7 7 0 0 0 0 14h1"/></svg></button>
+        <span class="top-divider short"></span>
+        <button class="button button-subtle" id="saveProjectBtn"><svg viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg><span>Guardar</span></button>
+        <button class="button button-primary" id="exportBtn"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg><span>Exportar</span></button>
+        <button class="avatar" aria-label="Perfil">L</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="tool-rail" aria-label="Herramientas">
+        <div class="tool-group">
+          <button class="tool active" data-tool="brush" title="Pincel (B)" aria-label="Pincel"><svg viewBox="0 0 24 24"><path d="m14 6 4 4M3 21c4 0 7-2 8-6l8-8a2.12 2.12 0 0 0-3-3l-8 8c-4 1-6 4-5 9Z"/><path d="M8 16s1 1 1 2"/></svg></button>
+          <button class="tool" data-tool="eraser" title="Borrador (E)" aria-label="Borrador"><svg viewBox="0 0 24 24"><path d="m7 21-4-4a2 2 0 0 1 0-3L14 3a2 2 0 0 1 3 0l4 4a2 2 0 0 1 0 3L11 21H7Z"/><path d="m5 12 7 7M12 21h9"/></svg></button>
+          <button class="tool" data-tool="line" title="Línea (L)" aria-label="Línea"><svg viewBox="0 0 24 24"><path d="M5 19 19 5"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/></svg></button>
+          <button class="tool" data-tool="rectangle" title="Rectángulo (R)" aria-label="Rectángulo"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="1"/></svg></button>
+          <button class="tool" data-tool="ellipse" title="Elipse (O)" aria-label="Elipse"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="9" ry="7"/></svg></button>
+        </div>
+        <div class="rail-separator"></div>
+        <div class="tool-group">
+          <button class="tool" id="handTool" title="Mover lienzo (Espacio)" aria-label="Mover lienzo"><svg viewBox="0 0 24 24"><path d="M8 11V5a2 2 0 1 1 4 0v5-7a2 2 0 1 1 4 0v7-5a2 2 0 1 1 4 0v9a7 7 0 0 1-7 7h-1a7 7 0 0 1-5-2l-4-4a2 2 0 0 1 3-3l2 2"/></svg></button>
+          <button class="tool" id="onionBtn" title="Piel de cebolla (O)" aria-label="Piel de cebolla"><svg viewBox="0 0 24 24"><path d="M12 3c-4.5 0-8 3.6-8 8.1 0 4.2 3.6 8.9 8 8.9s8-4.7 8-8.9C20 6.6 16.5 3 12 3Z"/><path d="M12 3V1M9 6c1-1 2-1 3-1"/></svg></button>
+          <button class="tool" id="gridBtn" title="Cuadrícula" aria-label="Cuadrícula"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18M3 9h18M3 15h18"/></svg></button>
+        </div>
+        <div class="rail-bottom"><button class="tool" id="helpBtn" title="Atajos de teclado" aria-label="Ayuda"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9a2.5 2.5 0 1 1 4.5 1.5c-1.4 1-2.1 1.5-2.1 3M12 17.5h.01"/></svg></button></div>
+      </aside>
+
+      <section class="editor-column">
+        <div class="canvas-toolbar">
+          <div class="context-tools"><span class="tool-context-icon" id="currentToolIcon">✳</span><span id="currentToolName">Pincel</span><span class="context-divider"></span><label for="brushSize">Tamaño</label><input id="brushSize" type="range" min="1" max="40" value="5"><span class="size-value" id="sizeValue">5 px</span></div>
+          <div class="canvas-actions"><button class="mini-button" id="zoomOut" title="Alejar">−</button><span class="zoom-value" id="zoomValue">100%</span><button class="mini-button" id="zoomIn" title="Acercar">+</button><span class="context-divider"></span><button class="fit-button" id="fitCanvas">Ajustar</button></div>
+        </div>
+        <div class="stage-wrap" id="stageWrap">
+          <div class="canvas-stage" id="canvasStage">
+            <canvas id="onionCanvas" class="paper-layer" aria-hidden="true"></canvas>
+            <canvas id="artCanvas" class="paper-layer" aria-label="Lienzo de animación"></canvas>
+            <canvas id="previewCanvas" class="paper-layer" aria-hidden="true"></canvas>
+            <div class="canvas-grid" id="canvasGrid"></div>
+          </div>
+          <div class="stage-caption"><span><span class="live-dot"></span> LIENZO</span><span>1280 × 720 px <span class="caption-separator">·</span> 16:9</span></div>
+        </div>
+        <section class="timeline" aria-label="Línea de tiempo">
+          <div class="timeline-head">
+            <div class="timeline-title"><span class="timeline-glyph">▤</span><strong>Línea de tiempo</strong><span class="fps-chip"><b id="fpsLabel">12</b> FPS</span></div>
+            <div class="timeline-controls"><button class="timeline-icon" id="onionToggle" title="Piel de cebolla"><svg viewBox="0 0 24 24"><path d="M12 3c-4.5 0-8 3.6-8 8.1 0 4.2 3.6 8.9 8 8.9s8-4.7 8-8.9C20 6.6 16.5 3 12 3Z"/></svg></button><button class="timeline-icon" id="addFrameBtn" title="Nuevo fotograma"><svg viewBox="0 0 24 24"><path d="M12 5v14m-7-7h14"/></svg></button><button class="timeline-icon" id="duplicateFrameBtn" title="Duplicar fotograma"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg></button><button class="timeline-icon danger-hover" id="deleteFrameBtn" title="Eliminar fotograma"><svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m4 4v6m6-6v6"/></svg></button><span class="timeline-divider"></span><button class="play-button" id="playBtn" title="Reproducir (Espacio)"><svg viewBox="0 0 24 24"><path d="m8 5 12 7-12 7z"/></svg><span>Reproducir</span></button></div>
+          </div>
+          <div class="timeline-body">
+            <div class="layer-label"><div class="layer-color"></div><div class="layer-copy"><strong>Dibujo 1</strong><span>CAPA DE ANIMACIÓN</span></div><button class="layer-menu" title="Opciones de capa">···</button></div>
+            <div class="frames-viewport" id="framesViewport"><div class="frame-ruler" id="frameRuler"></div><div class="frames-row" id="framesRow"></div><div class="playhead" id="playhead"><span></span></div></div>
+          </div>
+          <div class="timeline-foot"><span id="frameStatus">Fotograma 1 de 8</span><div class="timeline-foot-right"><span>Duración</span><button class="duration-control" id="fpsControl">12 fps <span>⌄</span></button><span class="foot-separator"></span><span id="durationLabel">0,7 s</span></div></div>
+        </section>
+      </section>
+
+      <aside class="inspector">
+        <div class="inspector-heading"><span>PROPIEDADES</span><button class="more-button" title="Más opciones">···</button></div>
+        <div class="inspector-scroll">
+          <section class="inspector-section">
+            <div class="section-title"><span>Color del trazo</span><button class="collapse-mark">−</button></div>
+            <div class="color-main"><button id="colorSwatch" class="color-swatch" aria-label="Cambiar color"><span></span></button><div class="color-values"><strong id="hexValue">#26252B</strong><span>HEX</span></div><input id="colorPicker" type="color" value="#26252b" aria-label="Selector de color"><button class="eyedropper" id="randomColorBtn" title="Color aleatorio"><svg viewBox="0 0 24 24"><path d="m16 4 4 4M14 6l4 4M3 21l3.5-.5L20 7a2.1 2.1 0 0 0-3-3L3.5 17.5 3 21Z"/></svg></button></div>
+            <div class="swatches" id="swatches"><button style="--swatch:#26252b" aria-label="Carbón"></button><button style="--swatch:#f46b55" aria-label="Coral"></button><button style="--swatch:#f2b84b" aria-label="Amarillo"></button><button style="--swatch:#65b99a" aria-label="Menta"></button><button style="--swatch:#6091e8" aria-label="Azul"></button><button style="--swatch:#9b75db" aria-label="Violeta"></button><button style="--swatch:#e787ab" aria-label="Rosa"></button><button style="--swatch:#ffffff" aria-label="Blanco"></button></div>
+          </section>
+          <section class="inspector-section brush-section"><div class="section-title"><span>Pincel</span><button class="collapse-mark">−</button></div><div class="property-row"><span>Grosor</span><strong id="thicknessLabel">5 px</strong></div><input class="full-range" type="range" min="1" max="40" value="5" id="thicknessRange"><div class="brush-preview-wrap"><div class="brush-preview" id="brushPreview"></div><span>Vista previa</span></div><div class="property-row opacity-row"><span>Opacidad</span><strong id="opacityValue">100%</strong></div><input class="full-range" type="range" min="10" max="100" value="100" id="opacityRange"></section>
+          <section class="inspector-section animation-info"><div class="section-title"><span>Animación</span><button class="collapse-mark">−</button></div><div class="info-card"><div class="info-icon">✦</div><div><strong>Pequeño salto</strong><span>Animación cuadro a cuadro</span></div><button class="edit-name" id="renameBtn" title="Renombrar">↗</button></div><div class="metric-grid"><div><span>FOTOGRAMAS</span><strong id="frameCountMetric">08</strong></div><div><span>VELOCIDAD</span><strong id="fpsMetric">12 <small>fps</small></strong></div></div></section>
+          <div class="hint-card"><span class="hint-spark">✳</span><p><strong>Un trazo a la vez.</strong><br>Tu próxima gran historia empieza con un fotograma.</p></div>
+        </div>
+        <div class="inspector-footer"><span class="status-light"></span>Espacio creativo listo</div>
+      </aside>
+    </main>
+  </div>
+  <div class="toast" id="toast" role="status"></div>
+  <div class="modal-backdrop" id="helpModal" hidden><div class="help-modal"><div class="modal-header"><div><span class="modal-kicker">LIG · GUÍA RÁPIDA</span><h2>Atajos para crear</h2></div><button class="modal-close" id="closeHelp" aria-label="Cerrar">×</button></div><div class="shortcut-list"><div><span>Pincel</span><kbd>B</kbd></div><div><span>Borrador</span><kbd>E</kbd></div><div><span>Línea</span><kbd>L</kbd></div><div><span>Rectángulo / Elipse</span><kbd>R / O</kbd></div><div><span>Reproducir / pausar</span><kbd>Espacio</kbd></div><div><span>Deshacer / rehacer</span><kbd>⌘ Z / ⇧ ⌘ Z</kbd></div><div><span>Nuevo fotograma</span><kbd>⌘ ↵</kbd></div></div><p class="modal-note">Dibuja en el lienzo y usa la línea de tiempo para dar vida a cada trazo.</p></div></div>
+  <script src="app.js"></script>
+</body>
+</html>
