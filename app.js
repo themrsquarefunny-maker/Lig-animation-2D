@@ -1,3 +1,7 @@
+import { Capacitor } from '@capacitor/core';
+import { Directory, Filesystem } from '@capacitor/filesystem';
+import { Share } from '@capacitor/share';
+
 (() => {
   const W = 1280, H = 720;
   const $ = (s) => document.querySelector(s);
@@ -95,8 +99,10 @@
   $('#playBtn').addEventListener('click',togglePlayback);
   $('#zoomIn').addEventListener('click',()=>setZoom(zoom+.1));$('#zoomOut').addEventListener('click',()=>setZoom(zoom-.1));$('#fitCanvas').addEventListener('click',()=>setZoom(1));
   function setZoom(v){zoom=Math.max(.6,Math.min(1.5,v));art.parentElement.style.width=`${Math.min(98,76*zoom)}%`;$('#zoomValue').textContent=`${Math.round(zoom*100)}%`;}
-  $('#exportBtn').addEventListener('click',()=>{const a=document.createElement('a');a.download=`${projectName.toLowerCase().replace(/[^a-z0-9]+/g,'-')}-fotograma-${String(current+1).padStart(2,'0')}.png`;a.href=frames[current].toDataURL('image/png');a.click();notify('Fotograma exportado como PNG');});
-  $('#saveProjectBtn').addEventListener('click',()=>{const project={format:'lig-animation-project',version:1,name:projectName,width:W,height:H,fps,frames:frames.map(frameData)};const blob=new Blob([JSON.stringify(project)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`${projectName.toLowerCase().replace(/[^a-z0-9]+/g,'-')}.lig.json`;a.click();URL.revokeObjectURL(a.href);notify('Proyecto guardado en tu dispositivo');});
+  function safeFileName(value){return value.toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');}
+  async function shareFile(name,data){const file=await Filesystem.writeFile({path:name,data,directory:Directory.Cache});await Share.share({title:name,text:'Creado con Lig Animación 2D',files:[file.uri],dialogTitle:'Compartir archivo'});}
+  $('#exportBtn').addEventListener('click',async()=>{const name=`${safeFileName(projectName)}-fotograma-${String(current+1).padStart(2,'0')}.png`;const dataUrl=frames[current].toDataURL('image/png');if(Capacitor.isNativePlatform()){try{await shareFile(name,dataUrl.split(',')[1]);notify('Fotograma listo para compartir o guardar');}catch(error){notify('No se pudo compartir el fotograma');}}else{const a=document.createElement('a');a.download=name;a.href=dataUrl;a.click();notify('Fotograma exportado como PNG');}});
+  $('#saveProjectBtn').addEventListener('click',async()=>{const project={format:'lig-animation-project',version:1,name:projectName,width:W,height:H,fps,frames:frames.map(frameData)};const content=JSON.stringify(project);const name=`${safeFileName(projectName)}.lig.json`;if(Capacitor.isNativePlatform()){try{const bytes=new TextEncoder().encode(content);let binary='';for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));await shareFile(name,btoa(binary));notify('Proyecto listo para compartir o guardar');}catch(error){notify('No se pudo compartir el proyecto');}}else{const blob=new Blob([content],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();URL.revokeObjectURL(a.href);notify('Proyecto guardado en tu dispositivo');}});
   $('#renameBtn').addEventListener('click',()=>{const next=prompt('Nombre de la animación',projectName);if(next&&next.trim()){projectName=next.trim();$('#projectName').textContent=projectName;$('.info-card strong').textContent=projectName;persist();notify('Nombre actualizado');}});
   $('#helpBtn').addEventListener('click',()=>$('#helpModal').hidden=false);$('#closeHelp').addEventListener('click',()=>$('#helpModal').hidden=true);$('#helpModal').addEventListener('click',e=>{if(e.target.id==='helpModal')e.currentTarget.hidden=true;});
   function applyHistory(from,to){if(!from.length)return;to.push({frames:frames.map(c=>{const clone=makeCanvas();clone.getContext('2d').drawImage(c,0,0);return clone}),current});const state=from.pop();frames=state.frames;current=Math.min(state.current,frames.length-1);drawMain();syncFrameData();persist();}
