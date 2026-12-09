@@ -32,9 +32,23 @@ cd android
 
 El APK quedará en `android/app/build/outputs/apk/debug/app-debug.apk`.
 
+## Funciones de la alpha 4
+
+- Herramienta de relleno por áreas conectadas que toma el color activo; mantenla presionada para ajustar la tolerancia.
+- Navegación más natural del lienzo: también puedes empezar a arrastrar desde el espacio oscuro punteado que lo rodea. El movimiento, zoom y giro solo cambian la vista, nunca los píxeles del dibujo.
+- Clips y capas con creación de clips de animación o marcadores de video beta; los clips de animación se pueden alargar o acortar arrastrando su borde y al extenderlos se mantiene el último fotograma.
+- Los clips y la tolerancia se guardan junto con cada proyecto.
+
+## Funciones de la alpha 3
+
+- La app inicia en una biblioteca de proyectos a pantalla completa con tarjetas, vistas previas, creación, importación, duplicación, renombrado y eliminación.
+- Engranaje dentro del editor para cambiar de proyecto o salir al menú sin perder los cambios guardados.
+- Navegación del lienzo solo visual: pellizca con dos dedos para acercar/alejar y rota para girar; arrastra con el modo mano para mover. No altera el tamaño ni los píxeles de la animación. Los controles de zoom y «Ajustar» siguen disponibles.
+- La vista muestra el modo de navegación y el nivel/ángulo; el modo mano separa el gesto de mover del dibujo.
+
 ## Funciones de la alpha 2
 
-- Interfaz reacomodada en horizontal para mostrar lienzo, inspector y línea de tiempo en pantallas bajas; los controles de deshacer/rehacer permanecen visibles en móvil.
+- Interfaz reacomodada en horizontal para mostrar lienzo, inspector y línea de tiempo; deshacer/rehacer permanece visible en móvil.
 - Mantén presionado el pincel para abrir sus ajustes: preajustes de lápiz/tinta/marcador, punta redonda/cuadrada, tamaño, opacidad y estabilizador.
 - Selector de color avanzado con cuadro de saturación/valor, tono, campo HEX, paleta rápida y colores recientes.
 
