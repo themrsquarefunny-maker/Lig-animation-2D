@@ -1,6 +1,7 @@
 import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
+import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output, Quality, canEncodeAudio, canEncodeVideo } from 'mediabunny';
 
 (() => {
   const W = 1280;
@@ -37,7 +38,15 @@ import { Share } from '@capacitor/share';
   let clips = [];
   let activeClipId = '';
   let activeSublayerId = '';
-  let keyframesEnabled = false;
+  let stretchFrameEnabled = false;
+  let selectedStretchFrames = new Set();
+  let motionEditorFrame = 0;
+  let motionTransformDraft = null;
+  let frameTransformState = null;
+  let shapeType = 'line';
+  let shapeHoldTimer = null;
+  let shapeHoldTriggered = false;
+  let exportInProgress = false;
   let keyframeDraft = null;
   let keyframeDraftKey = '';
   let timelineMode = 'clips';
@@ -227,6 +236,13 @@ import { Share } from '@capacitor/share';
   function activeClip() {
     return clips.find((clip) => clip.id === activeClipId);
   }
+  function timelineUnit() {
+    const value = Number.parseFloat(getComputedStyle($('#framesViewport')).getPropertyValue('--timeline-unit'));
+    return Number.isFinite(value) && value > 0 ? value : 59;
+  }
+  function clipFrameBudget(clip) {
+    return Math.max(1, 2400 - Math.max(0, Math.floor(Number(clip?.start) || 0)));
+  }
   function isEditableClip(clip) {
     return ['animation', 'reference'].includes(clip?.type);
   }
@@ -263,8 +279,94 @@ import { Share } from '@capacitor/share';
   function setSublayerFrames(clip, layer, frameDataList) {
     if (!clip || !layer) return;
     const saved = Array.isArray(frameDataList) ? frameDataList : [];
+    const previousDurations = getSublayerDurations(clip, layer);
     if (layer.id === clip.baseSublayerId) clip.frames = saved;
     else layer.frames = saved;
+    setSublayerDurations(clip, layer, saved.map((_, index) => previousDurations[index] || 1));
+  }
+  function normalizeFrameDurations(values, length) {
+    let remaining = 2400;
+    return Array.from({ length }, (_, index) => {
+      const requested = Math.max(1, Math.min(120, Math.round(Number(values?.[index]) || 1)));
+      const minimumForRest = Math.max(0, length - index - 1);
+      const exposure = Math.min(requested, Math.max(1, remaining - minimumForRest));
+      remaining -= exposure;
+      return exposure;
+    });
+  }
+  function getSublayerDurations(clip, layer) {
+    const length = getSublayerFrames(clip, layer).length;
+    const saved = layer?.id === clip?.baseSublayerId ? clip?.frameDurations : layer?.frameDurations;
+    return normalizeFrameDurations(saved, length);
+  }
+  function setSublayerDurations(clip, layer, values) {
+    if (!clip || !layer) return;
+    const length = getSublayerFrames(clip, layer).length;
+    const durations = normalizeFrameDurations(values, length);
+    if (layer.id === clip.baseSublayerId) clip.frameDurations = durations;
+    else layer.frameDurations = durations;
+  }
+  function insertActiveFrame(index, canvas, exposure = 1) {
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    const durations = layer ? getSublayerDurations(clip, layer) : frames.map(() => 1);
+    frames.splice(index, 0, canvas);
+    durations.splice(index, 0, Math.max(1, Math.min(120, Math.round(exposure))));
+    if (layer) {
+      setSublayerFrames(clip, layer, frames.map(frameData));
+      setSublayerDurations(clip, layer, durations);
+      layer.keyframes = (layer.keyframes || []).map((keyframe) => ({
+        ...keyframe, frame: keyframe.frame >= index ? keyframe.frame + 1 : keyframe.frame,
+      }));
+      clip.duration = Math.max(Number(clip.duration) || 0, clipTimelineDuration(clip));
+    }
+  }
+  function removeActiveFrame(index) {
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    const durations = layer ? getSublayerDurations(clip, layer) : frames.map(() => 1);
+    frames.splice(index, 1);
+    durations.splice(index, 1);
+    if (layer) {
+      if (!frames.length) {
+        frames.push(blankFrame());
+        durations.push(1);
+      }
+      setSublayerFrames(clip, layer, frames.map(frameData));
+      setSublayerDurations(clip, layer, durations);
+      layer.keyframes = (layer.keyframes || []).filter((keyframe) => keyframe.frame !== index)
+        .map((keyframe) => ({ ...keyframe, frame: keyframe.frame > index ? keyframe.frame - 1 : keyframe.frame }));
+      clip.duration = Math.max(1, Math.min(Number(clip.duration) || 1, Math.max(1, clipTimelineDuration(clip))));
+    }
+    return durations;
+  }
+  function sublayerTimelineDuration(clip, layer) {
+    return Math.min(2400, getSublayerDurations(clip, layer).reduce((sum, duration) => sum + duration, 0));
+  }
+  function clipTimelineDuration(clip) {
+    return getClipSublayers(clip).reduce((duration, layer) => Math.max(duration, sublayerTimelineDuration(clip, layer)), 0);
+  }
+  function sublayerFrameIndexAtTime(clip, layer, time) {
+    const durations = getSublayerDurations(clip, layer);
+    if (!durations.length) return 0;
+    const localTime = Math.max(0, Math.floor(time));
+    let end = 0;
+    for (let index = 0; index < durations.length; index++) {
+      end += durations[index];
+      if (localTime < end) return index;
+    }
+    return durations.length - 1;
+  }
+  function sublayerFrameStartTime(clip, layer, frameIndex) {
+    return getSublayerDurations(clip, layer).slice(0, Math.max(0, frameIndex)).reduce((sum, duration) => sum + duration, 0);
+  }
+  function syncFramePlaybackPosition() {
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    framePlaybackCursor = layer ? sublayerFrameStartTime(clip, layer, current) : current;
+    if (clip?.type === 'animation' && layer) {
+      globalPlaybackFrame = (Number(clip.start) || 0) + framePlaybackCursor;
+    }
   }
   function activeSublayer(clip = activeClip()) {
     const layers = getClipSublayers(clip);
@@ -281,12 +383,11 @@ import { Share } from '@capacitor/share';
   function keyframeDraftIdentity(clip = activeClip(), layer = activeSublayer(clip), frame = current) {
     return clip && layer ? `${clip.id}:${layer.id}:${frame}` : '';
   }
-  function transformAtFrame(layer, frame) {
-    const base = defaultLayerTransform();
-    if (!keyframesEnabled || !Array.isArray(layer?.keyframes) || !layer.keyframes.length) return base;
-    const keyframes = layer.keyframes.slice().sort((a, b) => a.frame - b.frame);
-    const before = [...keyframes].reverse().find((keyframe) => keyframe.frame <= frame);
-    const after = keyframes.find((keyframe) => keyframe.frame >= frame);
+  function interpolateKeyframes(keyframes, frame) {
+    const ordered = Array.isArray(keyframes) ? keyframes.slice().sort((a, b) => a.frame - b.frame) : [];
+    if (!ordered.length) return defaultLayerTransform();
+    const before = [...ordered].reverse().find((keyframe) => keyframe.frame <= frame);
+    const after = ordered.find((keyframe) => keyframe.frame >= frame);
     if (!before) return normalizedTransform(after);
     if (!after || before.frame === after.frame) return normalizedTransform(before);
     const left = normalizedTransform(before);
@@ -303,12 +404,86 @@ import { Share } from '@capacitor/share';
       opacity: left.opacity + (right.opacity - left.opacity) * progress,
     });
   }
+  function transformAtFrame(layer, frame) {
+    return interpolateKeyframes(layer?.keyframes, frame);
+  }
+  function motionTransformAtFrame(clip, frame) {
+    if (motionTransformDraft?.clipId === clip?.id && motionTransformDraft.frame === frame) {
+      return normalizedTransform(motionTransformDraft.value);
+    }
+    if (frameTransformState?.kind === 'motion' && frameTransformState.clipId === clip?.id
+      && frameTransformState.frame === frame) return normalizedTransform(frameTransformState.previewTransform);
+    return interpolateKeyframes(clip?.keyframes, frame);
+  }
+  function composeTransforms(child, parent) {
+    const inner = normalizedTransform(child);
+    const outer = normalizedTransform(parent);
+    const radians = outer.rotation * Math.PI / 180;
+    return normalizedTransform({
+      x: outer.x + outer.scale * (inner.x * Math.cos(radians) - inner.y * Math.sin(radians)),
+      y: outer.y + outer.scale * (inner.x * Math.sin(radians) + inner.y * Math.cos(radians)),
+      scale: inner.scale * outer.scale,
+      rotation: inner.rotation + outer.rotation,
+      opacity: inner.opacity * outer.opacity,
+    });
+  }
+  function removeParentTransform(combined, parent) {
+    const result = normalizedTransform(combined);
+    const outer = normalizedTransform(parent);
+    const radians = outer.rotation * Math.PI / 180;
+    const dx = result.x - outer.x;
+    const dy = result.y - outer.y;
+    const safeScale = Math.max(0.25, outer.scale);
+    return normalizedTransform({
+      x: (dx * Math.cos(radians) + dy * Math.sin(radians)) / safeScale,
+      y: (-dx * Math.sin(radians) + dy * Math.cos(radians)) / safeScale,
+      scale: result.scale / safeScale,
+      rotation: result.rotation - outer.rotation,
+      opacity: outer.opacity > 0 ? result.opacity / outer.opacity : result.opacity,
+    });
+  }
+  function transformPoint(point, transform) {
+    const value = normalizedTransform(transform);
+    const radians = value.rotation * Math.PI / 180;
+    const x = point.x - W / 2;
+    const y = point.y - H / 2;
+    return {
+      x: W / 2 + value.x + value.scale * (x * Math.cos(radians) - y * Math.sin(radians)),
+      y: H / 2 + value.y + value.scale * (x * Math.sin(radians) + y * Math.cos(radians)),
+    };
+  }
+  function transformVector(vector, transform) {
+    const value = normalizedTransform(transform);
+    const radians = value.rotation * Math.PI / 180;
+    return {
+      x: value.scale * (vector.x * Math.cos(radians) - vector.y * Math.sin(radians)),
+      y: value.scale * (vector.x * Math.sin(radians) + vector.y * Math.cos(radians)),
+    };
+  }
   function currentLayerTransform() {
     const clip = activeClip();
     const layer = activeSublayer(clip);
     if (!clip || !layer) return defaultLayerTransform();
     const identity = keyframeDraftIdentity(clip, layer, current);
     return keyframeDraftKey === identity && keyframeDraft ? normalizedTransform(keyframeDraft) : transformAtFrame(layer, current);
+  }
+  function motionTransformForLayer(clip, layer, globalFrame, excludeMotionId = '') {
+    const targetKey = `${clip.id}:${layer.id}`;
+    const activeMotions = clips.filter((motion) => motion.type === 'motion' && motion.id !== excludeMotionId
+      && (motion.targets || []).some((target) => `${target.clipId}:${target.sublayerId}` === targetKey)
+      && globalFrame >= (Number(motion.start) || 0)
+      && globalFrame - (Number(motion.start) || 0) < Math.max(1, Number(motion.duration) || 1))
+      .sort((a, b) => (Number(a.layer) || 0) - (Number(b.layer) || 0));
+    return activeMotions.reduce((combined, motion) => composeTransforms(combined, motionTransformAtFrame(
+      motion, Math.floor(globalFrame - (Number(motion.start) || 0)),
+    )), defaultLayerTransform());
+  }
+  function currentRenderedLayerTransform() {
+    const clip = activeClip();
+    const layer = activeSublayer(clip);
+    if (!clip || !layer) return defaultLayerTransform();
+    const globalFrame = (Number(clip.start) || 0) + sublayerFrameStartTime(clip, layer, current);
+    return composeTransforms(currentLayerTransform(), motionTransformForLayer(clip, layer, globalFrame));
   }
   function drawTransformedImage(context, image, transform, alpha = 1) {
     const value = normalizedTransform(transform);
@@ -324,18 +499,22 @@ import { Share } from '@capacitor/share';
     if (!layer?.visible) return;
     const layerFrames = getSublayerFrames(clip, layer);
     if (!layerFrames.length) return;
-    const localFrame = Math.max(0, Math.floor(frameNumber - (Number(clip.start) || 0)));
-    const imageData = layerFrames[Math.min(localFrame, layerFrames.length - 1)];
+    const localTime = Math.max(0, Math.floor(frameNumber - (Number(clip.start) || 0)));
+    const localFrame = sublayerFrameIndexAtTime(clip, layer, localTime);
+    const imageData = layerFrames[localFrame];
     const image = mediaImage(imageData);
     if (!image?.complete || !image.naturalWidth) return;
-    const transform = transformAtFrame(layer, localFrame);
-    drawTransformedImage(context, image, transform, parentOpacity * (Number(layer.opacity) || 0));
+    const layerTransform = transformAtFrame(layer, localFrame);
+    const motionTransform = motionTransformForLayer(clip, layer, frameNumber);
+    drawTransformedImage(context, image, composeTransforms(layerTransform, motionTransform), parentOpacity * (Number(layer.opacity) || 0));
   }
   function staticReferenceFrame() {
     const selected = activeClip();
-    const localFrame = isPlaying ? framePlaybackCursor : current;
+    const selectedLayer = isEditableClip(selected) ? activeSublayer(selected) : null;
+    const localTime = isPlaying ? framePlaybackCursor
+      : selectedLayer ? sublayerFrameStartTime(selected, selectedLayer, current) : current;
     return timelineMode === 'frames' && selected?.type === 'reference'
-      ? (Number(selected.start) || 0) + localFrame : globalPlaybackFrame;
+      ? (Number(selected.start) || 0) + localTime : globalPlaybackFrame;
   }
   function skippedReferenceSublayer() {
     return timelineMode === 'frames' && activeClip()?.type === 'reference' ? activeSublayerId : '';
@@ -389,7 +568,7 @@ import { Share } from '@capacitor/share';
     const id = createId();
     const sublayerId = createId();
     return {
-      id, name, type: 'animation', frames: clipFrames, current: 0, duration: clipFrames.length, start: 0, layer: 1,
+      id, name, type: 'animation', frames: clipFrames, frameDurations: clipFrames.map(() => 1), current: 0, duration: clipFrames.length, start: 0, layer: 1,
       baseSublayerId: sublayerId, activeSublayerId: sublayerId,
       sublayers: [{ id: sublayerId, name: 'Capa 1', type: 'animation', current: 0, visible: true, opacity: 1, keyframes: [] }],
     };
@@ -399,7 +578,7 @@ import { Share } from '@capacitor/share';
     const sublayerId = createId();
     const blank = frameData(blankFrame());
     return {
-      id, name, type: 'reference', frames: [blank], current: 0, duration: Math.max(1, timelineLength()), start: 0,
+      id, name, type: 'reference', frames: [blank], frameDurations: [1], current: 0, duration: Math.max(1, timelineLength()), start: 0,
       layer: Math.max(1, ...clips.map((item) => (Number(item.layer) || 0) + 1)), opacity: 0.26, mediaData: '',
       baseSublayerId: sublayerId, activeSublayerId: sublayerId,
       sublayers: [{ id: sublayerId, name: 'Capa 1', type: 'reference', current: 0, visible: true, opacity: 1, keyframes: [] }],
@@ -412,15 +591,17 @@ import { Share } from '@capacitor/share';
     setSublayerFrames(clip, layer, frames.map(frameData));
     layer.current = current;
     clip.current = current;
-    clip.duration = Math.max(Number(clip.duration) || 0, frames.length);
+    clip.duration = Math.max(Number(clip.duration) || 0, clipTimelineDuration(clip));
   }
   function clipTypeName(type) {
-    return ({ animation: 'ANIMACIÓN', video: 'VIDEO · BETA', background: 'FONDO', reference: 'REFERENCIA', audio: 'AUDIO · MP3' })[type] || 'CAPA';
+    return ({ animation: 'ANIMACIÓN', motion: 'MOVIMIENTO · KEYFRAMES', video: 'VIDEO · BETA', background: 'FONDO', reference: 'REFERENCIA', audio: 'AUDIO · MP3' })[type] || 'CAPA';
   }
   function updateFrameEditorControls() {
     const editable = timelineMode === 'frames' && isEditableClip(activeClip());
     $('#sublayersBtn').hidden = !editable;
-    $('#keyframeBtn').hidden = !editable || !keyframesEnabled;
+    $('#keyframeBtn').hidden = !editable;
+    $('#stretchFrameBtn').hidden = !editable || !stretchFrameEnabled;
+    $('#stretchFrameBtn').classList.toggle('selected', selectedStretchFrames.size > 0 && selectedStretchFrames.has(current));
     const layer = editable ? activeSublayer() : null;
     const hasKeyframe = Boolean(layer?.keyframes?.some((keyframe) => keyframe.frame === current));
     $('#keyframeBtn').classList.toggle('selected', hasKeyframe);
@@ -498,10 +679,14 @@ import { Share } from '@capacitor/share';
   function cloneClipRecord(clip) {
     const copy = { ...clip };
     if (Array.isArray(clip.frames)) copy.frames = [...clip.frames];
+    if (Array.isArray(clip.frameDurations)) copy.frameDurations = [...clip.frameDurations];
+    if (Array.isArray(clip.keyframes)) copy.keyframes = clip.keyframes.map((keyframe) => ({ ...keyframe }));
+    if (Array.isArray(clip.targets)) copy.targets = clip.targets.map((target) => ({ ...target }));
     if (Array.isArray(clip.sublayers)) {
       copy.sublayers = clip.sublayers.map((layer) => ({
         ...layer,
         ...(Array.isArray(layer.frames) ? { frames: [...layer.frames] } : {}),
+        ...(Array.isArray(layer.frameDurations) ? { frameDurations: [...layer.frameDurations] } : {}),
         keyframes: Array.isArray(layer.keyframes) ? layer.keyframes.map((keyframe) => ({ ...keyframe })) : [],
       }));
     }
@@ -520,7 +705,7 @@ import { Share } from '@capacitor/share';
     project.clips = clips.map(cloneClipRecord);
     project.activeClipId = activeClipId;
     project.activeSublayerId = activeSublayerId;
-    project.keyframesEnabled = keyframesEnabled;
+    project.stretchFrameEnabled = stretchFrameEnabled;
     project.fillTolerance = fillTolerance;
     project.brush = { size, opacity, smoothing, tip: brushTip, color };
     project.updatedAt = Date.now();
@@ -550,30 +735,168 @@ import { Share } from '@capacitor/share';
     const cssScale = ($('#canvasStage').clientWidth || W) / W;
     return `translate(${value.x * cssScale}px, ${value.y * cssScale}px) rotate(${value.rotation}deg) scale(${value.scale})`;
   }
+  function canvasAlphaBounds(canvas) {
+    const context = canvas.getContext('2d');
+    const pixels = context.getImageData(0, 0, W, H).data;
+    let minX = W;
+    let minY = H;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (!pixels[(y * W + x) * 4 + 3]) continue;
+        minX = Math.min(minX, x);
+        minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x);
+        maxY = Math.max(maxY, y);
+      }
+    }
+    return maxX < 0 ? { x: W * 0.2, y: H * 0.2, width: W * 0.6, height: H * 0.6 }
+      : { x: minX, y: minY, width: Math.max(12, maxX - minX), height: Math.max(12, maxY - minY) };
+  }
+  function transformedBounds(bounds, transform) {
+    const corners = [
+      { x: bounds.x, y: bounds.y }, { x: bounds.x + bounds.width, y: bounds.y },
+      { x: bounds.x + bounds.width, y: bounds.y + bounds.height }, { x: bounds.x, y: bounds.y + bounds.height },
+    ].map((corner) => transformPoint(corner, transform));
+    const xs = corners.map((corner) => corner.x);
+    const ys = corners.map((corner) => corner.y);
+    return {
+      corners,
+      center: { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 },
+    };
+  }
+  function transformSelectionHandles(bounds) {
+    if (!bounds) return null;
+    const topLeft = { x: bounds.x, y: bounds.y };
+    const topRight = { x: bounds.x + bounds.width, y: bounds.y };
+    const bottomRight = { x: bounds.x + bounds.width, y: bounds.y + bounds.height };
+    const bottomLeft = { x: bounds.x, y: bounds.y + bounds.height };
+    const centerTop = { x: (topLeft.x + topRight.x) / 2, y: (topLeft.y + topRight.y) / 2 };
+    const center = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+    const outward = { x: centerTop.x - center.x, y: centerTop.y - center.y };
+    const outwardLength = Math.max(1, Math.hypot(outward.x, outward.y));
+    const rotationHandle = { x: centerTop.x + outward.x / outwardLength * 30, y: centerTop.y + outward.y / outwardLength * 30 };
+    return { topLeft, topRight, bottomRight, bottomLeft, centerTop, center, rotationHandle };
+  }
+  function drawTransformSelection(context, bounds, transform = null) {
+    if (!bounds) return;
+    const baseHandles = transformSelectionHandles(bounds);
+    const box = transform ? transformedBounds(bounds, transform) : {
+      corners: [baseHandles.topLeft, baseHandles.topRight, baseHandles.bottomRight, baseHandles.bottomLeft],
+      center: baseHandles.center,
+    };
+    const handles = box.corners;
+    const [topLeft, topRight, bottomRight, bottomLeft] = handles;
+    const centerTop = { x: (topLeft.x + topRight.x) / 2, y: (topLeft.y + topRight.y) / 2 };
+    const center = box.center || { x: (topLeft.x + bottomRight.x) / 2, y: (topLeft.y + bottomRight.y) / 2 };
+    const outward = { x: centerTop.x - center.x, y: centerTop.y - center.y };
+    const outwardLength = Math.max(1, Math.hypot(outward.x, outward.y));
+    const rotationHandle = { x: centerTop.x + outward.x / outwardLength * 30, y: centerTop.y + outward.y / outwardLength * 30 };
+    context.save();
+    context.strokeStyle = '#8d9cff';
+    context.fillStyle = '#171925';
+    context.lineWidth = 2;
+    context.setLineDash([8, 5]);
+    context.beginPath();
+    context.moveTo(topLeft.x, topLeft.y);
+    context.lineTo(topRight.x, topRight.y);
+    context.lineTo(bottomRight.x, bottomRight.y);
+    context.lineTo(bottomLeft.x, bottomLeft.y);
+    context.closePath();
+    context.stroke();
+    context.setLineDash([]);
+    context.beginPath();
+    context.moveTo(centerTop.x, centerTop.y);
+    context.lineTo(rotationHandle.x, rotationHandle.y);
+    context.stroke();
+    [topLeft, topRight, bottomRight, bottomLeft].forEach((corner) => {
+      context.fillRect(corner.x - 5, corner.y - 5, 10, 10);
+      context.strokeRect(corner.x - 5, corner.y - 5, 10, 10);
+    });
+    context.beginPath();
+    context.arc(rotationHandle.x, rotationHandle.y, 6, 0, Math.PI * 2);
+    context.fill();
+    context.stroke();
+    context.restore();
+    return { topLeft, topRight, bottomRight, bottomLeft, centerTop, center, rotationHandle };
+  }
+  function motionSelectionBounds(motion, globalFrame, excludeMotionId = motion.id) {
+    const scratch = makeCanvas();
+    const context = scratch.getContext('2d');
+    (motion.targets || []).forEach((target) => {
+      const clip = clips.find((item) => item.id === target.clipId && item.type === 'animation');
+      const layer = clip && getClipSublayers(clip).find((item) => item.id === target.sublayerId);
+      if (!clip || !layer || !layer.visible) return;
+      const localTime = Math.floor(globalFrame - (Number(clip.start) || 0));
+      if (localTime < 0 || localTime >= (Number(clip.duration) || clipTimelineDuration(clip))) return;
+      const frameIndex = sublayerFrameIndexAtTime(clip, layer, localTime);
+      const data = getSublayerFrames(clip, layer)[frameIndex];
+      const image = mediaImage(data);
+      if (!image?.complete || !image.naturalWidth) return;
+      const baseTransform = composeTransforms(transformAtFrame(layer, frameIndex),
+        motionTransformForLayer(clip, layer, globalFrame, excludeMotionId));
+      drawTransformedImage(context, image, baseTransform, Number(layer.opacity) || 0);
+    });
+    const pixels = context.getImageData(0, 0, W, H).data;
+    let minX = W;
+    let minY = H;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (!pixels[(y * W + x) * 4 + 3]) continue;
+        minX = Math.min(minX, x);
+        minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x);
+        maxY = Math.max(maxY, y);
+      }
+    }
+    return maxX < 0 ? null : { x: minX, y: minY, width: Math.max(12, maxX - minX), height: Math.max(12, maxY - minY) };
+  }
+  function drawFrameTransformOverlay() {
+    if (tool !== 'moveFrame' || isPlaying) return;
+    const clip = activeClip();
+    if (timelineMode === 'frames' && isEditableClip(clip)) {
+      const layer = activeSublayer(clip);
+      const bounds = frameTransformState?.kind === 'layer' ? frameTransformState.bounds : canvasAlphaBounds(frames[current] || blankFrame());
+      drawTransformSelection(pctx, bounds);
+      return;
+    }
+    if (timelineMode === 'clips' && clip?.type === 'motion') {
+      const globalFrame = globalPlaybackFrame;
+      const bounds = frameTransformState?.kind === 'motion'
+        ? frameTransformState.bounds : motionSelectionBounds(clip, globalFrame);
+      if (!bounds) return;
+      const localFrame = Math.floor(globalFrame - (Number(clip.start) || 0));
+      drawTransformSelection(pctx, bounds, motionTransformAtFrame(clip, localFrame));
+    }
+  }
   function drawMain() {
     drawStaticMedia(true, staticReferenceFrame(), skippedReferenceSublayer());
     ctx.clearRect(0, 0, W, H);
     sbctx.clearRect(0, 0, W, H);
     sactx.clearRect(0, 0, W, H);
+    pctx.clearRect(0, 0, W, H);
     const clip = activeClip();
     const editingLayer = timelineMode === 'frames' && isEditableClip(clip) ? activeSublayer(clip) : null;
     if (editingLayer) {
       const layers = getClipSublayers(clip);
       const activeIndex = layers.findIndex((layer) => layer.id === editingLayer.id);
-      const editorFrameIndex = isPlaying ? framePlaybackCursor : current;
+      const editorLocalTime = isPlaying ? framePlaybackCursor : sublayerFrameStartTime(clip, editingLayer, current);
+      const editorGlobalTime = (Number(clip.start) || 0) + editorLocalTime;
       if (clip.type === 'animation') {
-        const editorFrame = (Number(clip.start) || 0) + editorFrameIndex;
-        layers.slice(0, activeIndex).forEach((layer) => drawSublayerFrame(sbctx, clip, layer, editorFrame));
-        layers.slice(activeIndex + 1).forEach((layer) => drawSublayerFrame(sactx, clip, layer, editorFrame));
+        layers.slice(0, activeIndex).forEach((layer) => drawSublayerFrame(sbctx, clip, layer, editorGlobalTime));
+        layers.slice(activeIndex + 1).forEach((layer) => drawSublayerFrame(sactx, clip, layer, editorGlobalTime));
       }
       if (editingLayer.visible && frames[current]) ctx.drawImage(frames[current], 0, 0);
-      const transform = keyframesEnabled
-        ? (isPlaying ? transformAtFrame(editingLayer, editorFrameIndex) : currentLayerTransform())
-        : defaultLayerTransform();
+      const layerTransform = isPlaying ? transformAtFrame(editingLayer, current) : currentLayerTransform();
+      const motionTransform = motionTransformForLayer(clip, editingLayer, editorGlobalTime);
+      const transform = composeTransforms(layerTransform, motionTransform);
       const groupOpacity = clip.type === 'reference' ? Math.max(0, Math.min(1, Number(clip.opacity) || 0.26)) : 1;
       const layerOpacity = editingLayer.visible ? Math.max(0, Math.min(1, Number(editingLayer.opacity) || 0)) : 0;
       const editorOpacity = groupOpacity * layerOpacity * transform.opacity;
-      const editorTransform = keyframesEnabled ? cssTransformForLayer(transform) : '';
+      const editorTransform = cssTransformForLayer(transform);
       art.style.transform = editorTransform;
       preview.style.transform = editorTransform;
       art.style.opacity = String(editorOpacity);
@@ -586,6 +909,7 @@ import { Share } from '@capacitor/share';
       preview.style.opacity = '';
     }
     drawOnion();
+    drawFrameTransformOverlay();
     updateBrushPreview();
   }
 
@@ -620,16 +944,39 @@ import { Share } from '@capacitor/share';
     });
   }
 
+  function captureHistoryState() {
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    return {
+      frames: cloneFrames(),
+      current,
+      clipId: clip?.id || '',
+      sublayerId: layer?.id || '',
+      frameDurations: layer ? getSublayerDurations(clip, layer) : null,
+      keyframes: layer ? (layer.keyframes || []).map((keyframe) => ({ ...keyframe })) : null,
+      motionKeyframes: clip?.type === 'motion' ? (clip.keyframes || []).map((keyframe) => ({ ...keyframe })) : null,
+      motionTargets: clip?.type === 'motion' ? (clip.targets || []).map((target) => ({ ...target })) : null,
+      clipDuration: clip?.duration,
+      framePlaybackCursor,
+      globalPlaybackFrame,
+      selectedStretchFrames: [...selectedStretchFrames],
+    };
+  }
   function pushHistory() {
-    undoStack.push({ frames: cloneFrames(), current });
+    undoStack.push(captureHistoryState());
     if (undoStack.length > 15) undoStack.shift();
     redoStack = [];
   }
+  function resetFrameEditorContext() {
+    undoStack = [];
+    redoStack = [];
+    selectedStretchFrames.clear();
+  }
 
   function timelineLength() {
-    const relevant = clips.filter((clip) => ['animation', 'video', 'audio'].includes(clip.type));
+    const relevant = clips.filter((clip) => ['animation', 'motion', 'video', 'audio'].includes(clip.type));
     const endFrame = Math.max(1, ...relevant.map((clip) => {
-      const frameCount = isEditableClip(clip) ? sublayerFramesCount(clip) : 1;
+      const frameCount = isEditableClip(clip) ? clipTimelineDuration(clip) : 1;
       return (Number(clip.start) || 0) + Math.max(1, Number(clip.duration) || frameCount || 1);
     }));
     return Math.min(2400, endFrame);
@@ -665,7 +1012,8 @@ import { Share } from '@capacitor/share';
       tick.textContent = String(frame + 1).padStart(2, '0');
       ruler.appendChild(tick);
     }
-    ruler.style.width = `${Math.max($('#framesViewport').clientWidth, length * 59)}px`;
+    const unit = timelineUnit();
+    ruler.style.width = `${Math.max($('#framesViewport').clientWidth, length * unit)}px`;
   }
 
   function renderClips() {
@@ -683,7 +1031,7 @@ import { Share } from '@capacitor/share';
       track.appendChild(lane);
     }
     clips.forEach((clip) => {
-      const clipFrameCount = isEditableClip(clip) ? sublayerFramesCount(clip) : clip.frames?.length || 1;
+      const clipFrameCount = isEditableClip(clip) ? clipTimelineDuration(clip) : clip.frames?.length || 1;
       const duration = Math.max(1, Number(clip.duration) || clipFrameCount || 1);
       const layer = Math.max(0, Number(clip.layer) || 0);
       const card = document.createElement('div');
@@ -691,7 +1039,7 @@ import { Share } from '@capacitor/share';
       card.dataset.clipId = clip.id;
       const icon = document.createElement('span');
       icon.className = 'clip-layer-icon';
-      icon.textContent = ({ animation: '▤', video: '▶', background: '▧', reference: '◌', audio: '♫' })[clip.type] || '▤';
+      icon.textContent = ({ animation: '▤', motion: '⌁', video: '▶', background: '▧', reference: '◌', audio: '♫' })[clip.type] || '▤';
       const copy = document.createElement('span');
       copy.className = 'clip-layer-copy';
       const title = document.createElement('strong');
@@ -733,9 +1081,10 @@ import { Share } from '@capacitor/share';
       block.className = `timeline-clip-block ${clip.type}${clip.id === activeClipId ? ' selected' : ''}`;
       block.dataset.clipId = clip.id;
       block.dataset.layer = String(layer);
-      block.style.left = `${Math.max(0, Number(clip.start) || 0) * 59}px`;
+      const unit = timelineUnit();
+      block.style.left = `${Math.max(0, Number(clip.start) || 0) * unit}px`;
       block.style.top = `${layer * 36 + 4}px`;
-      block.style.width = `${Math.max(49, duration * 59 - 4)}px`;
+      block.style.width = `${Math.max(unit - 7, duration * unit - 4)}px`;
       block.title = `${clip.name} · ${duration} fotogramas · arrastra para mover o superponer`;
       const blockName = document.createElement('strong');
       blockName.textContent = `${icon.textContent} ${clip.name}`;
@@ -752,14 +1101,15 @@ import { Share } from '@capacitor/share';
       track.appendChild(block);
     });
     const length = timelineLength();
-    const width = Math.max($('#framesViewport').clientWidth, length * 59 + 59);
+    const unit = timelineUnit();
+    const width = Math.max($('#framesViewport').clientWidth, length * unit + unit);
     track.style.width = `${width}px`;
     track.style.height = `${Math.max(1, maxLayer + 1) * 36}px`;
     track.dataset.length = String(length);
     $('#clipsCountLabel').textContent = `${clips.length} ${clips.length === 1 ? 'clip' : 'clips'}`;
     if (timelineMode === 'clips') renderClipRuler(length);
     const cursor = timelineMode === 'clips' ? globalPlaybackFrame : (isPlaying ? framePlaybackCursor : current);
-    playhead.style.left = `${cursor * 59 + 28}px`;
+    playhead.style.left = `${cursor * unit + unit / 2}px`;
     syncClipHeader();
   }
 
@@ -767,7 +1117,10 @@ import { Share } from '@capacitor/share';
     const target = clips.find((clip) => clip.id === id);
     if (!target) return;
     if (isPlaying) stopPlayback();
-    if (activeClipId !== id) saveActiveClipFrames();
+    if (activeClipId !== id) {
+      saveActiveClipFrames();
+      resetFrameEditorContext();
+    }
     activeClipId = id;
     if (isEditableClip(target)) {
       activeSublayerId = target.activeSublayerId || target.baseSublayerId || '';
@@ -776,11 +1129,20 @@ import { Share } from '@capacitor/share';
       const restored = await Promise.all(savedFrames.map(restoreData));
       frames = restored.length ? restored : [blankFrame()];
       current = Math.max(0, Math.min(Number(layer.current ?? target.current) || 0, frames.length - 1));
-      framePlaybackCursor = current;
-      if (target.type === 'animation') globalPlaybackFrame = (Number(target.start) || 0) + current;
+      syncFramePlaybackPosition();
       setTimelineMode('frames');
       drawMain();
       syncFrameData();
+    } else if (target.type === 'motion') {
+      activeSublayerId = '';
+      const start = Math.max(0, Number(target.start) || 0);
+      const duration = Math.max(1, Number(target.duration) || 1);
+      if (globalPlaybackFrame < start || globalPlaybackFrame >= start + duration) globalPlaybackFrame = start;
+      motionEditorFrame = Math.max(0, Math.min(duration - 1, globalPlaybackFrame - start));
+      motionTransformDraft = null;
+      setTimelineMode('clips');
+      renderComposition(globalPlaybackFrame);
+      openMotionEditor(target);
     } else {
       activeSublayerId = '';
       globalPlaybackFrame = Math.max(0, Number(target.start) || 0);
@@ -796,6 +1158,7 @@ import { Share } from '@capacitor/share';
   function addAnimationClip() {
     if (isPlaying) stopPlayback();
     saveActiveClipFrames();
+    resetFrameEditorContext();
     const clip = makeAnimationClip(undefined, [blankFrame()]);
     clip.start = globalPlaybackFrame;
     clip.layer = Math.max(1, ...clips.map((item) => (Number(item.layer) || 0) + 1));
@@ -815,9 +1178,44 @@ import { Share } from '@capacitor/share';
     persist();
     notify('Nuevo clip de animación');
   }
+  function makeMotionClip(name) {
+    const count = clips.filter((clip) => clip.type === 'motion').length + 1;
+    const currentClip = activeClip();
+    const targetClips = currentClip?.type === 'animation'
+      ? [currentClip] : clips.filter((clip) => clip.type === 'animation');
+    const targets = targetClips.flatMap((clip) => getClipSublayers(clip)
+      .map((layer) => ({ clipId: clip.id, sublayerId: layer.id })));
+    return {
+      id: createId(), name: name || `Movimiento De keyframes${count > 1 ? ` ${count}` : ''}`, type: 'motion',
+      start: Math.max(0, Math.min(2399, Math.floor(Number(globalPlaybackFrame) || 0))),
+      layer: Math.max(1, ...clips.map((item) => (Number(item.layer) || 0) + 1)),
+      duration: Math.max(1, Math.min(timelineLength(), 2400 - Math.max(0, Math.floor(Number(globalPlaybackFrame) || 0)))),
+      keyframes: [], targets,
+    };
+  }
+  function addMotionClip() {
+    if (isPlaying) stopPlayback();
+    saveActiveClipFrames();
+    resetFrameEditorContext();
+    const clip = makeMotionClip();
+    clips.push(clip);
+    activeClipId = clip.id;
+    activeSublayerId = '';
+    motionEditorFrame = 0;
+    motionTransformDraft = null;
+    setTimelineMode('clips');
+    renderClips();
+    $('#clipTypeMenu').hidden = true;
+    $('#clipsModal').hidden = true;
+    globalPlaybackFrame = clip.start;
+    openMotionEditor(clip);
+    persist();
+    notify('Movimiento De keyframes creado con las capas de animación seleccionadas');
+  }
   function addReferenceClip(importImage = false) {
     if (isPlaying) stopPlayback();
     saveActiveClipFrames();
+    resetFrameEditorContext();
     const clip = makeReferenceClip();
     clips.push(clip);
     activeClipId = clip.id;
@@ -839,8 +1237,10 @@ import { Share } from '@capacitor/share';
   function addVideoClip() {
     if (isPlaying) stopPlayback();
     saveActiveClipFrames();
+    resetFrameEditorContext();
     const number = clips.filter((clip) => clip.type === 'video').length + 1;
-    const clip = { id: createId(), name: `Video ${number}`, type: 'video', start: globalPlaybackFrame, layer: clips.length, duration: 24 };
+    const start = Math.max(0, Math.min(2399, Math.floor(Number(globalPlaybackFrame) || 0)));
+    const clip = { id: createId(), name: `Video ${number}`, type: 'video', start, layer: clips.length, duration: Math.min(24, 2400 - start) };
     clips.push(clip);
     activeClipId = clip.id;
     activeSublayerId = '';
@@ -855,15 +1255,17 @@ import { Share } from '@capacitor/share';
     if (type === 'reference') return addReferenceClip(true);
     if (isPlaying) stopPlayback();
     saveActiveClipFrames();
+    resetFrameEditorContext();
     const counts = clips.filter((clip) => clip.type === type).length + 1;
     const isBackground = type === 'background';
+    const start = isBackground ? 0 : Math.max(0, Math.min(2399, Math.floor(Number(globalPlaybackFrame) || 0)));
     const clip = {
       id: createId(),
       name: ({ background: 'Fondo', reference: 'Referencia', audio: 'Audio' })[type] + ` ${counts}`,
       type,
-      start: isBackground ? 0 : globalPlaybackFrame,
+      start,
       layer: isBackground ? 0 : Math.max(1, ...clips.map((item) => (Number(item.layer) || 0) + 1)),
-      duration: type === 'audio' ? 1 : Math.max(1, timelineLength()),
+      duration: type === 'audio' ? 1 : Math.min(Math.max(1, timelineLength()), 2400 - start),
       opacity: type === 'reference' ? 0.26 : 1,
       mediaData: '',
     };
@@ -899,7 +1301,7 @@ import { Share } from '@capacitor/share';
     const clip = activeClip();
     const editable = isEditableClip(clip);
     const panel = $('#keyframeEditor');
-    panel.hidden = !keyframesEnabled || !editable;
+    panel.hidden = !editable;
     if (panel.hidden) return;
     const layer = activeSublayer(clip);
     const value = getKeyframeDraft();
@@ -981,6 +1383,7 @@ import { Share } from '@capacitor/share';
   }
   async function loadSublayer(clip, layer) {
     if (!clip || !layer) return;
+    resetFrameEditorContext();
     activeSublayerId = layer.id;
     clip.activeSublayerId = layer.id;
     keyframeDraft = null;
@@ -988,8 +1391,7 @@ import { Share } from '@capacitor/share';
     const restored = await Promise.all(getSublayerFrames(clip, layer).map(restoreData));
     frames = restored.length ? restored : [blankFrame()];
     current = Math.max(0, Math.min(Number(layer.current ?? clip.current) || 0, frames.length - 1));
-    framePlaybackCursor = current;
-    if (clip.type === 'animation') globalPlaybackFrame = (Number(clip.start) || 0) + current;
+    syncFramePlaybackPosition();
     setTimelineMode('frames');
     drawMain();
     syncFrameData();
@@ -1009,6 +1411,7 @@ import { Share } from '@capacitor/share';
     const clip = activeClip();
     if (!isEditableClip(clip)) return;
     saveActiveClipFrames();
+    resetFrameEditorContext();
     const layers = getClipSublayers(clip);
     const count = Math.max(1, Math.min(240, Number(clip.duration) || frames.length || 1));
     const blank = frameData(blankFrame());
@@ -1016,9 +1419,10 @@ import { Share } from '@capacitor/share';
     layers.push(layer);
     clip.activeSublayerId = layer.id;
     activeSublayerId = layer.id;
-    frames = Array.from({ length: count }, () => blankFrame());
+      frames = Array.from({ length: count }, () => blankFrame());
     current = Math.min(current, frames.length - 1);
     layer.current = current;
+    syncFramePlaybackPosition();
     keyframeDraft = null;
     keyframeDraftKey = '';
     drawMain();
@@ -1081,9 +1485,10 @@ import { Share } from '@capacitor/share';
   function saveCurrentKeyframe() {
     const clip = activeClip();
     const layer = activeSublayer(clip);
-    if (!keyframesEnabled || !isEditableClip(clip) || !layer) return;
+    if (!isEditableClip(clip) || !layer) return;
     saveActiveClipFrames();
     const value = normalizedTransform(getKeyframeDraft());
+    pushHistory();
     if (!Array.isArray(layer.keyframes)) layer.keyframes = [];
     const existing = layer.keyframes.find((keyframe) => keyframe.frame === current);
     if (existing) Object.assign(existing, value);
@@ -1101,9 +1506,9 @@ import { Share } from '@capacitor/share';
     const clip = activeClip();
     const layer = activeSublayer(clip);
     if (!layer) return;
-    const originalLength = layer.keyframes?.length || 0;
+    if (!(layer.keyframes || []).some((keyframe) => keyframe.frame === current)) return;
+    pushHistory();
     layer.keyframes = (layer.keyframes || []).filter((keyframe) => keyframe.frame !== current);
-    if (layer.keyframes.length === originalLength) return;
     keyframeDraft = null;
     keyframeDraftKey = '';
     drawMain();
@@ -1115,7 +1520,7 @@ import { Share } from '@capacitor/share';
   function updateKeyframeDraftFromControls() {
     const clip = activeClip();
     const layer = activeSublayer(clip);
-    if (!keyframesEnabled || !layer) return;
+    if (!layer) return;
     keyframeDraft = normalizedTransform({
       x: Number($('#keyframeX').value),
       y: Number($('#keyframeY').value),
@@ -1129,6 +1534,169 @@ import { Share } from '@capacitor/share';
     $('#keyframeRotationValue').textContent = `${Math.round(keyframeDraft.rotation)}°`;
     $('#keyframeStatus').textContent = `Edición · fotograma ${current + 1}`;
     drawMain();
+  }
+  function motionTargetsFor(clip) {
+    return Array.isArray(clip?.targets) ? clip.targets : [];
+  }
+  function renderMotionTargets(clip) {
+    const container = $('#motionTargets');
+    container.replaceChildren();
+    const allTargets = clips.filter((item) => item.type === 'animation').flatMap((item) =>
+      getClipSublayers(item).map((layer) => ({ clipId: item.id, sublayerId: layer.id, clipName: item.name, layerName: layer.name })));
+    const selected = new Set(motionTargetsFor(clip).map((target) => `${target.clipId}:${target.sublayerId}`));
+    if (!allTargets.length) {
+      const empty = document.createElement('p');
+      empty.className = 'motion-empty';
+      empty.textContent = 'Añade primero un clip de animación para poder agrupar sus subcapas.';
+      container.appendChild(empty);
+    }
+    allTargets.forEach((target) => {
+      const label = document.createElement('label');
+      label.className = 'motion-target-card';
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = selected.has(`${target.clipId}:${target.sublayerId}`);
+      checkbox.dataset.motionTargetClip = target.clipId;
+      checkbox.dataset.motionTargetLayer = target.sublayerId;
+      const copy = document.createElement('span');
+      const title = document.createElement('strong');
+      title.textContent = `${target.clipName} · ${target.layerName}`;
+      const description = document.createElement('small');
+      const targetClip = clips.find((item) => item.id === target.clipId);
+      const targetLayer = getClipSublayers(targetClip).find((layer) => layer.id === target.sublayerId);
+      description.textContent = `${getSublayerFrames(targetClip, targetLayer).length} dibujos · Capa ${Number(targetClip?.layer || 0) + 1}`;
+      copy.append(title, description);
+      label.append(checkbox, copy);
+      container.appendChild(label);
+    });
+    $('#motionSelectAllBtn').disabled = !allTargets.length;
+    $('#motionSelectAllBtn').textContent = allTargets.length && selected.size === allTargets.length
+      ? 'Deseleccionar todas' : 'Seleccionar todas';
+  }
+  function renderMotionTimeline(clip) {
+    const duration = Math.max(1, Math.min(2400, Number(clip.duration) || 1));
+    const viewport = $('#motionTimelineViewport');
+    const track = $('#motionTimelineTrack');
+    const frameWidth = 24;
+    track.replaceChildren();
+    track.style.width = `${Math.max(viewport.clientWidth, duration * frameWidth)}px`;
+    track.style.setProperty('--motion-frame-width', `${frameWidth}px`);
+    const ruler = document.createElement('div');
+    ruler.className = 'motion-timeline-ruler';
+    ruler.setAttribute('aria-hidden', 'true');
+    track.appendChild(ruler);
+    (clip.keyframes || []).forEach((keyframe) => {
+      const marker = document.createElement('button');
+      marker.type = 'button';
+      marker.className = `motion-keyframe-marker${keyframe.frame === motionEditorFrame ? ' selected' : ''}`;
+      marker.dataset.motionFrame = String(keyframe.frame);
+      marker.style.left = `${keyframe.frame * frameWidth + frameWidth / 2}px`;
+      marker.title = `Fotograma clave ${keyframe.frame + 1}`;
+      marker.setAttribute('aria-label', `Ir al fotograma clave ${keyframe.frame + 1}`);
+      marker.textContent = '◆';
+      track.appendChild(marker);
+    });
+    const playheadMarker = document.createElement('span');
+    playheadMarker.className = 'motion-track-playhead';
+    playheadMarker.style.left = `${motionEditorFrame * frameWidth + frameWidth / 2}px`;
+    playheadMarker.setAttribute('aria-hidden', 'true');
+    track.appendChild(playheadMarker);
+    $('#motionFrameRange').max = String(duration - 1);
+    $('#motionFrameRange').value = String(motionEditorFrame);
+    $('#motionFrameLabel').textContent = `${motionEditorFrame + 1} / ${duration}`;
+  }
+  function renderMotionEditor(clip = activeClip()) {
+    if (!clip || clip.type !== 'motion') return;
+    const duration = Math.max(1, Number(clip.duration) || 1);
+    motionEditorFrame = Math.max(0, Math.min(duration - 1, motionEditorFrame));
+    $('#motionEditorTitle').textContent = clip.name;
+    renderMotionTargets(clip);
+    renderMotionTimeline(clip);
+    const value = motionTransformAtFrame(clip, motionEditorFrame);
+    motionTransformDraft = { clipId: clip.id, frame: motionEditorFrame, value: normalizedTransform(value) };
+    $('#motionX').value = String(Math.round(value.x));
+    $('#motionY').value = String(Math.round(value.y));
+    $('#motionScale').value = String(Math.round(value.scale * 100));
+    $('#motionRotation').value = String(Math.round(value.rotation));
+    $('#motionXValue').textContent = `${Math.round(value.x)} px`;
+    $('#motionYValue').textContent = `${Math.round(value.y)} px`;
+    $('#motionScaleValue').textContent = `${Math.round(value.scale * 100)}%`;
+    $('#motionRotationValue').textContent = `${Math.round(value.rotation)}°`;
+    const hasKeyframe = (clip.keyframes || []).some((keyframe) => keyframe.frame === motionEditorFrame);
+    $('#motionSaveKeyframeBtn').textContent = hasKeyframe ? 'Actualizar fotograma clave' : 'Crear fotograma clave';
+    $('#motionDeleteKeyframeBtn').hidden = !hasKeyframe;
+  }
+  function openMotionEditor(clip = activeClip()) {
+    if (!clip || clip.type !== 'motion') return;
+    if (isPlaying) stopPlayback();
+    const start = Math.max(0, Number(clip.start) || 0);
+    const duration = Math.max(1, Number(clip.duration) || 1);
+    motionEditorFrame = Math.max(0, Math.min(duration - 1, Math.floor(globalPlaybackFrame - start)));
+    globalPlaybackFrame = start + motionEditorFrame;
+    renderMotionEditor(clip);
+    $('#motionEditorModal').hidden = false;
+    renderComposition(globalPlaybackFrame);
+    renderClips();
+  }
+  function setMotionEditorFrame(frame) {
+    const clip = activeClip();
+    if (clip?.type !== 'motion') return;
+    motionEditorFrame = Math.max(0, Math.min(Math.max(1, Number(clip.duration) || 1) - 1, Math.floor(frame)));
+    globalPlaybackFrame = (Number(clip.start) || 0) + motionEditorFrame;
+    motionTransformDraft = null;
+    renderMotionEditor(clip);
+    renderComposition(globalPlaybackFrame);
+    renderClips();
+  }
+  function updateMotionTransformDraftFromControls() {
+    const clip = activeClip();
+    if (clip?.type !== 'motion') return;
+    motionTransformDraft = {
+      clipId: clip.id,
+      frame: motionEditorFrame,
+      value: normalizedTransform({
+        x: Number($('#motionX').value),
+        y: Number($('#motionY').value),
+        scale: Number($('#motionScale').value) / 100,
+        rotation: Number($('#motionRotation').value),
+      }),
+    };
+    const value = motionTransformDraft.value;
+    $('#motionXValue').textContent = `${Math.round(value.x)} px`;
+    $('#motionYValue').textContent = `${Math.round(value.y)} px`;
+    $('#motionScaleValue').textContent = `${Math.round(value.scale * 100)}%`;
+    $('#motionRotationValue').textContent = `${Math.round(value.rotation)}°`;
+    renderComposition(globalPlaybackFrame);
+  }
+  function saveMotionKeyframe(clip = activeClip()) {
+    if (!clip || clip.type !== 'motion') return;
+    pushHistory();
+    if (!Array.isArray(clip.keyframes)) clip.keyframes = [];
+    const value = motionTransformDraft?.clipId === clip.id && motionTransformDraft.frame === motionEditorFrame
+      ? normalizedTransform(motionTransformDraft.value) : motionTransformAtFrame(clip, motionEditorFrame);
+    const existing = clip.keyframes.find((keyframe) => keyframe.frame === motionEditorFrame);
+    if (existing) Object.assign(existing, value);
+    else clip.keyframes.push({ frame: motionEditorFrame, ...value });
+    clip.keyframes.sort((a, b) => a.frame - b.frame);
+    motionTransformDraft = null;
+    renderMotionEditor(clip);
+    renderComposition(globalPlaybackFrame);
+    renderClips();
+    persist();
+    notify(`Movimiento · clave ${motionEditorFrame + 1} guardada`);
+  }
+  function deleteMotionKeyframe() {
+    const clip = activeClip();
+    if (clip?.type !== 'motion') return;
+    if (!(clip.keyframes || []).some((keyframe) => keyframe.frame === motionEditorFrame)) return;
+    pushHistory();
+    clip.keyframes = (clip.keyframes || []).filter((keyframe) => keyframe.frame !== motionEditorFrame);
+    motionTransformDraft = null;
+    renderMotionEditor(clip);
+    renderComposition(globalPlaybackFrame);
+    renderClips();
+    persist();
+    notify('Fotograma clave del movimiento eliminado');
   }
   function openSublayers() {
     if (!isEditableClip(activeClip())) return notify('Selecciona un clip de animación o referencia');
@@ -1166,44 +1734,72 @@ import { Share } from '@capacitor/share';
     notify(`Se eliminó ${removed.name}`);
   }
   function applyClipDuration(clip, duration) {
-    const maximum = clip.type === 'animation' ? 240 : 2400;
-    const nextLength = Math.max(1, Math.min(maximum, Math.round(duration)));
-    if (clip.type === 'animation') {
+    const nextLength = Math.max(1, Math.min(clipFrameBudget(clip), Math.round(duration)));
+    if (isEditableClip(clip)) {
       getClipSublayers(clip).forEach((layer) => {
         const layerFrames = getSublayerFrames(clip, layer);
-        if (layerFrames.length > nextLength) setSublayerFrames(clip, layer, layerFrames.slice(0, nextLength));
+        const durations = getSublayerDurations(clip, layer);
+        let remaining = nextLength;
+        let keepCount = 0;
+        const keptDurations = [];
+        while (keepCount < layerFrames.length && remaining > 0) {
+          const exposure = Math.min(durations[keepCount] || 1, remaining);
+          keptDurations.push(exposure);
+          remaining -= exposure;
+          keepCount++;
+        }
+        if (!keepCount) {
+          keepCount = 1;
+          keptDurations.push(1);
+          setSublayerFrames(clip, layer, [frameData(blankFrame())]);
+        } else if (keepCount < layerFrames.length) {
+          setSublayerFrames(clip, layer, layerFrames.slice(0, keepCount));
+        }
+        setSublayerDurations(clip, layer, keptDurations);
+        layer.keyframes = (layer.keyframes || []).filter((keyframe) => keyframe.frame < keepCount);
       });
       if (clip.id === activeClipId && timelineMode === 'frames') {
-        frames.length = Math.min(frames.length, nextLength);
-        if (!frames.length) frames = [blankFrame()];
+        const layer = activeSublayer(clip);
+        frames.length = Math.max(1, getSublayerFrames(clip, layer).length);
         current = Math.min(current, frames.length - 1);
+        syncFramePlaybackPosition();
         drawMain();
         syncFrameData();
       }
-      clip.duration = nextLength;
-    } else {
-      clip.duration = nextLength;
+    } else if (clip.type === 'motion') {
+      clip.keyframes = (clip.keyframes || []).filter((keyframe) => keyframe.frame < nextLength);
+      motionTransformDraft = null;
     }
+    clip.duration = nextLength;
     renderClips();
     if (timelineMode === 'clips') renderComposition(globalPlaybackFrame);
     persist();
   }
 
   function syncFrameData() {
-    framesRow.innerHTML = '';
-    ruler.innerHTML = '';
-    const timelineLayer = isEditableClip(activeClip()) ? activeSublayer() : null;
-    frames.forEach((frame, index) => {
+    framesRow.replaceChildren();
+    ruler.replaceChildren();
+    const clip = activeClip();
+    const timelineLayer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    const durations = timelineLayer ? getSublayerDurations(clip, timelineLayer) : frames.map(() => 1);
+    const totalTimelineFrames = Math.min(2400, Math.max(1, durations.reduce((sum, value) => sum + value, 0)));
+    for (let frame = 0; frame < totalTimelineFrames; frame++) {
       const tick = document.createElement('div');
       tick.className = 'ruler-tick';
-      tick.textContent = String(index + 1).padStart(2, '0');
+      tick.textContent = String(frame + 1).padStart(2, '0');
       ruler.appendChild(tick);
-
+    }
+    frames.forEach((frame, index) => {
+      const exposure = durations[index] || 1;
+      const hasKeyframe = Boolean(timelineLayer?.keyframes?.some((keyframe) => keyframe.frame === index));
+      const isStretchSelected = selectedStretchFrames.has(index);
       const cell = document.createElement('button');
-      const hasKeyframe = keyframesEnabled && Boolean(timelineLayer?.keyframes?.some((keyframe) => keyframe.frame === index));
-      cell.className = `frame-cell${index === current ? ' selected' : ''}${hasKeyframe ? ' keyframe' : ''}`;
-      cell.setAttribute('aria-label', `Fotograma ${index + 1}${hasKeyframe ? ', con fotograma clave' : ''}`);
-      cell.title = `Fotograma ${index + 1}${hasKeyframe ? ' · Fotograma clave' : ''}`;
+      cell.type = 'button';
+      cell.className = `frame-cell${index === current ? ' selected' : ''}${hasKeyframe ? ' keyframe' : ''}${isStretchSelected ? ' stretch-selected' : ''}`;
+      const unit = timelineUnit();
+      cell.style.width = `${Math.max(49, exposure * unit - 3)}px`;
+      cell.setAttribute('aria-label', `Fotograma ${index + 1}, exposición ${exposure} ${exposure === 1 ? 'fotograma' : 'fotogramas'}${hasKeyframe ? ', con fotograma clave' : ''}`);
+      cell.title = `Fotograma ${index + 1} · exposición ${exposure}f${hasKeyframe ? ' · Fotograma clave' : ''}${stretchFrameEnabled ? ' · Shift + clic o mantén pulsado para agrupar' : ''}`;
       const thumb = document.createElement('canvas');
       thumb.width = 160;
       thumb.height = 90;
@@ -1213,19 +1809,44 @@ import { Share } from '@capacitor/share';
       number.className = 'frame-number';
       number.textContent = String(index + 1).padStart(2, '0');
       cell.appendChild(number);
-      cell.addEventListener('click', () => selectFrame(index));
+      let frameHoldTimer = null;
+      let frameHoldTriggered = false;
+      cell.addEventListener('pointerdown', (event) => {
+        clearTimeout(frameHoldTimer);
+        frameHoldTriggered = false;
+        if (!stretchFrameEnabled || event.pointerType === 'mouse') return;
+        frameHoldTimer = setTimeout(() => {
+          frameHoldTriggered = true;
+          selectFrame(index, { multi: true });
+        }, 460);
+      });
+      cell.addEventListener('pointerup', () => clearTimeout(frameHoldTimer));
+      cell.addEventListener('pointerleave', () => clearTimeout(frameHoldTimer));
+      cell.addEventListener('pointercancel', () => {
+        clearTimeout(frameHoldTimer);
+        frameHoldTriggered = false;
+      });
+      cell.addEventListener('click', (event) => {
+        if (frameHoldTriggered) { frameHoldTriggered = false; return; }
+        selectFrame(index, { shiftKey: event.shiftKey });
+      });
       framesRow.appendChild(cell);
     });
-    const clip = activeClip();
     const editableLayer = timelineMode === 'frames' && isEditableClip(clip) ? activeSublayer(clip) : null;
+    const currentExposure = editableLayer ? (durations[current] || 1) : 1;
+    const unit = timelineUnit();
     $('#frameStatus').textContent = timelineMode === 'clips'
       ? `Composición · ${clips.length} clips`
-      : `${editableLayer ? `${editableLayer.name} · ` : ''}Fotograma ${current + 1} de ${frames.length}`;
-    ruler.style.width = `${Math.max($('#framesViewport').clientWidth, frames.length * 59)}px`;
+      : `${editableLayer ? `${editableLayer.name} · ` : ''}Fotograma ${current + 1} de ${frames.length} · ${currentExposure}f`;
+    ruler.style.width = `${Math.max($('#framesViewport').clientWidth, totalTimelineFrames * unit)}px`;
+    framesRow.style.width = `${Math.max($('#framesViewport').clientWidth, totalTimelineFrames * unit)}px`;
     $('#frameCountMetric').textContent = String(frames.length).padStart(2, '0');
-    const clipDurationFrames = timelineMode === 'frames' ? Math.max(frames.length, Number(clip?.duration) || 0) : timelineLength();
+    const clipDurationFrames = timelineMode === 'frames' ? Math.max(clipTimelineDuration(clip), Number(clip?.duration) || 0) : timelineLength();
     $('#durationLabel').textContent = `${(clipDurationFrames / fps).toFixed(1).replace('.', ',')} s`;
-    playhead.style.left = `${current * 59 + 28}px`;
+    const cursor = timelineMode === 'frames' && editableLayer
+      ? (isPlaying ? framePlaybackCursor : sublayerFrameStartTime(clip, editableLayer, current))
+      : timelineMode === 'clips' ? globalPlaybackFrame : current;
+    playhead.style.left = `${cursor * unit + unit / 2}px`;
     $('#playBtn').classList.toggle('playing', isPlaying);
     $('#playBtn').innerHTML = isPlaying
       ? '<svg viewBox="0 0 24 24"><path d="M7 5h4v14H7zm7 0h4v14h-4z"/></svg><span>Pausar</span>'
@@ -1234,27 +1855,79 @@ import { Share } from '@capacitor/share';
       setSublayerFrames(clip, editableLayer, frames.map(frameData));
       editableLayer.current = current;
       clip.current = current;
-      clip.duration = Math.max(Number(clip.duration) || 0, sublayerFramesCount(clip), frames.length);
+      clip.duration = Math.max(Number(clip.duration) || 0, clipTimelineDuration(clip));
       renderClips();
       if (!$('#sublayersModal').hidden) renderKeyframeEditor();
     }
+    updateFrameEditorControls();
   }
 
-  function selectFrame(index) {
-    current = Math.max(0, Math.min(frames.length - 1, index));
-    framePlaybackCursor = current;
+  function selectFrame(index, options = {}) {
     const clip = activeClip();
-    if (isEditableClip(clip)) {
-      const layer = activeSublayer(clip);
-      if (layer) layer.current = current;
-      if (clip.type === 'animation') globalPlaybackFrame = (Number(clip.start) || 0) + current;
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    current = Math.max(0, Math.min(frames.length - 1, index));
+    if (stretchFrameEnabled && (options.shiftKey || options.multi) && selectedStretchFrames.size > 0) {
+      if (selectedStretchFrames.has(current) && selectedStretchFrames.size > 1) selectedStretchFrames.delete(current);
+      else selectedStretchFrames.add(current);
+    } else {
+      selectedStretchFrames = stretchFrameEnabled ? new Set([current]) : new Set();
     }
+    if (layer) layer.current = current;
+    syncFramePlaybackPosition();
     keyframeDraft = null;
     keyframeDraftKey = '';
     drawMain();
     syncFrameData();
     renderKeyframeEditor();
     persist();
+  }
+  function refreshStretchFrameSelectionLabel() {
+    const selected = [...selectedStretchFrames].sort((a, b) => a - b);
+    $('#stretchFrameSelectionLabel').textContent = selected.length > 1
+      ? `Se aplicará a ${selected.length} fotogramas seleccionados.`
+      : selected.length === 1 ? `Se aplicará al fotograma ${selected[0] + 1}.` : 'Se aplicará al fotograma actual.';
+  }
+  function openStretchFrameEditor() {
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    if (!layer) return notify('Abre primero un clip de animación o referencia');
+    if (!stretchFrameEnabled) return notify('Activa Estirar Frame (Beta) desde Opciones del proyecto');
+    if (!selectedStretchFrames.size) selectedStretchFrames = new Set([current]);
+    const exposure = getSublayerDurations(clip, layer)[current] || 1;
+    $('#stretchFrameRange').value = String(exposure);
+    $('#stretchFrameValue').textContent = `${exposure} ${exposure === 1 ? 'fotograma' : 'fotogramas'}`;
+    refreshStretchFrameSelectionLabel();
+    $('#stretchFrameModal').hidden = false;
+  }
+  function applyFrameExposureToSelection(allFrames = false) {
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    if (!layer) return;
+    const nextExposure = Math.max(1, Math.min(120, Number($('#stretchFrameRange').value) || 1));
+    const durations = getSublayerDurations(clip, layer);
+    let indexes = allFrames ? durations.map((_, index) => index)
+      : selectedStretchFrames.size ? [...selectedStretchFrames] : [current];
+    indexes = indexes.filter((index) => index >= 0 && index < durations.length);
+    if (!indexes.length) indexes = [current];
+    const selectedIndexes = new Set(indexes);
+    const untouchedDuration = durations.reduce((sum, duration, index) =>
+      sum + (selectedIndexes.has(index) ? 0 : duration), 0);
+    const maxExposure = Math.max(1, Math.floor((clipFrameBudget(clip) - untouchedDuration) / indexes.length));
+    const appliedExposure = Math.min(nextExposure, maxExposure);
+    pushHistory();
+    indexes.forEach((index) => { durations[index] = appliedExposure; });
+    setSublayerDurations(clip, layer, durations);
+    clip.duration = clipTimelineDuration(clip);
+    syncFramePlaybackPosition();
+    $('#stretchFrameModal').hidden = true;
+    drawMain();
+    syncFrameData();
+    renderClips();
+    persist();
+    const targetLabel = allFrames ? 'todos los fotogramas' : `${indexes.length} fotograma${indexes.length === 1 ? '' : 's'}`;
+    notify(appliedExposure < nextExposure
+      ? `Exposición aplicada a ${targetLabel}; ajustada a ${appliedExposure}f por el límite de 2400f`
+      : `Exposición aplicada a ${targetLabel}`);
   }
 
   function updateBrushPreview() {
@@ -1359,19 +2032,64 @@ import { Share } from '@capacitor/share';
     openBrushSettings();
     setTimeout(() => { brushHoldTriggered = false; }, 700);
   });
+  const shapeToolButton = $('#shapeTool');
+  shapeToolButton.addEventListener('pointerdown', () => {
+    clearTimeout(shapeHoldTimer);
+    shapeHoldTriggered = false;
+    shapeHoldTimer = setTimeout(() => {
+      shapeHoldTriggered = true;
+      $('#shapeMenu').hidden = false;
+    }, 475);
+  });
+  shapeToolButton.addEventListener('pointerup', () => {
+    clearTimeout(shapeHoldTimer);
+    if (shapeHoldTriggered) setTimeout(() => { shapeHoldTriggered = false; }, 700);
+  });
+  shapeToolButton.addEventListener('pointercancel', () => {
+    clearTimeout(shapeHoldTimer);
+    if (shapeHoldTriggered) setTimeout(() => { shapeHoldTriggered = false; }, 700);
+  });
+  shapeToolButton.addEventListener('contextmenu', (event) => {
+    event.preventDefault();
+    shapeHoldTriggered = true;
+    $('#shapeMenu').hidden = false;
+    setTimeout(() => { shapeHoldTriggered = false; }, 700);
+  });
+  $('#shapeMenu').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-shape]');
+    if (!button) return;
+    setShapeType(button.dataset.shape);
+    setTool('shape');
+  });
+  document.addEventListener('pointerdown', (event) => {
+    if (!event.target.closest('.shape-tool-wrap')) $('#shapeMenu').hidden = true;
+  });
 
   function setTool(nextTool) {
     tool = nextTool;
     document.querySelectorAll('.tool[data-tool]').forEach((button) => {
       button.classList.toggle('active', button.dataset.tool === tool);
     });
+    const shapeLabels = {
+      line: ['／', 'Línea'], rectangle: ['□', 'Rectángulo'], ellipse: ['◯', 'Óvalo'],
+    };
     const labels = {
-      brush: ['✳', 'Pincel'], eraser: ['⌫', 'Borrador'], line: ['／', 'Línea'],
-      rectangle: ['□', 'Rectángulo'], ellipse: ['◯', 'Elipse'], fill: ['◈', 'Relleno'],
+      brush: ['✳', 'Pincel'], eraser: ['⌫', 'Borrador'], shape: shapeLabels[shapeType],
+      fill: ['◈', 'Relleno'], moveFrame: ['⤢', 'Mover frame'],
     };
     $('#currentToolIcon').textContent = labels[tool]?.[0] || '✳';
     $('#currentToolName').textContent = labels[tool]?.[1] || 'Pincel';
-    art.style.cursor = tool === 'eraser' ? 'cell' : 'crosshair';
+    art.style.cursor = tool === 'eraser' ? 'cell' : tool === 'moveFrame' ? 'move' : 'crosshair';
+    if (timelineMode === 'clips') renderComposition(globalPlaybackFrame);
+    else drawMain();
+  }
+  function setShapeType(nextShape) {
+    if (!['line', 'rectangle', 'ellipse'].includes(nextShape)) return;
+    shapeType = nextShape;
+    $('#shapeMenu').hidden = true;
+    $('#shapeMenu').querySelectorAll('[data-shape]').forEach((button) => {
+      button.classList.toggle('selected', button.dataset.shape === shapeType);
+    });
   }
 
   function cameraCenterOnScreen() {
@@ -1382,7 +2100,7 @@ import { Share } from '@capacitor/share';
       y: wrapRect.top + stage.offsetTop + stage.offsetHeight / 2,
     };
   }
-  function point(event) {
+  function point(event, transformOverride) {
     const center = cameraCenterOnScreen();
     const dx = event.clientX - (center.x + panX);
     const dy = event.clientY - (center.y + panY);
@@ -1392,16 +2110,182 @@ import { Share } from '@capacitor/share';
     const stage = $('#canvasStage');
     let x = (localX + stage.offsetWidth / 2) / stage.offsetWidth * W;
     let y = (localY + stage.offsetHeight / 2) / stage.offsetHeight * H;
-    if (timelineMode === 'frames' && keyframesEnabled && isEditableClip(activeClip())) {
-      const transform = currentLayerTransform();
-      const dx = x - W / 2 - transform.x;
-      const dy = y - H / 2 - transform.y;
-      const radians = transform.rotation * Math.PI / 180;
-      const safeScale = Math.max(0.25, transform.scale);
-      x = W / 2 + (dx * Math.cos(radians) + dy * Math.sin(radians)) / safeScale;
-      y = H / 2 + (-dx * Math.sin(radians) + dy * Math.cos(radians)) / safeScale;
+    let transform = transformOverride;
+    if (transform === undefined && timelineMode === 'frames' && isEditableClip(activeClip())) transform = currentRenderedLayerTransform();
+    if (transform === undefined && timelineMode === 'clips' && tool === 'moveFrame' && activeClip()?.type === 'motion') {
+      const clip = activeClip();
+      transform = motionTransformAtFrame(clip, Math.floor(globalPlaybackFrame - (Number(clip.start) || 0)));
+    }
+    if (transform) {
+      const value = normalizedTransform(transform);
+      const relativeX = x - W / 2 - value.x;
+      const relativeY = y - H / 2 - value.y;
+      const rotation = value.rotation * Math.PI / 180;
+      const safeScale = Math.max(0.25, value.scale);
+      x = W / 2 + (relativeX * Math.cos(rotation) + relativeY * Math.sin(rotation)) / safeScale;
+      y = H / 2 + (-relativeX * Math.sin(rotation) + relativeY * Math.cos(rotation)) / safeScale;
     }
     return { x, y };
+  }
+
+  function transformPointFromEvent(event) {
+    return point(event, defaultLayerTransform());
+  }
+  function distanceBetween(left, right) {
+    return Math.hypot(left.x - right.x, left.y - right.y);
+  }
+  function activeFrameTransformTarget() {
+    if (timelineMode === 'frames' && isEditableClip(activeClip())) {
+      const clip = activeClip();
+      const layer = activeSublayer(clip);
+      const globalFrame = (Number(clip.start) || 0) + sublayerFrameStartTime(clip, layer, current);
+      return {
+        kind: 'layer', clip, layer, frame: current,
+        bounds: canvasAlphaBounds(frames[current] || blankFrame()),
+        parentTransform: motionTransformForLayer(clip, layer, globalFrame),
+        transform: currentRenderedLayerTransform(),
+      };
+    }
+    if (timelineMode === 'clips' && activeClip()?.type === 'motion') {
+      const clip = activeClip();
+      const frame = Math.max(0, Math.floor(globalPlaybackFrame - (Number(clip.start) || 0)));
+      return {
+        kind: 'motion', clip, frame,
+        bounds: motionSelectionBounds(clip, globalPlaybackFrame),
+        parentTransform: defaultLayerTransform(),
+        transform: motionTransformAtFrame(clip, frame),
+      };
+    }
+    return null;
+  }
+  function beginFrameTransform(event) {
+    const target = activeFrameTransformTarget();
+    if (!target?.bounds) {
+      notify(target?.kind === 'motion' ? 'No hay dibujos visibles en este fotograma del grupo' : 'Selecciona un dibujo para transformarlo');
+      return false;
+    }
+    const localPointer = point(event, target.transform);
+    const handles = transformSelectionHandles(target.bounds);
+    let handle = '';
+    if (distanceBetween(localPointer, handles.rotationHandle) <= 18) handle = 'rotate';
+    else {
+      const corners = [
+        ['scale-nw', handles.topLeft], ['scale-ne', handles.topRight],
+        ['scale-se', handles.bottomRight], ['scale-sw', handles.bottomLeft],
+      ];
+      handle = corners.find(([, position]) => distanceBetween(localPointer, position) <= 17)?.[0] || '';
+    }
+    const inside = localPointer.x >= target.bounds.x - 8
+      && localPointer.x <= target.bounds.x + target.bounds.width + 8
+      && localPointer.y >= target.bounds.y - 8
+      && localPointer.y <= target.bounds.y + target.bounds.height + 8;
+    if (!handle && !inside) return false;
+    if (!handle) handle = 'move';
+    const pointer = transformPointFromEvent(event);
+    const visualBounds = transformedBounds(target.bounds, target.transform);
+    const center = visualBounds.center;
+    const previousKeyframeDraft = keyframeDraft ? { ...keyframeDraft } : null;
+    frameTransformState = {
+      kind: target.kind,
+      clipId: target.clip.id,
+      sublayerId: target.layer?.id || '',
+      frame: target.frame,
+      bounds: target.bounds,
+      parentTransform: target.parentTransform,
+      startTransform: normalizedTransform(target.transform),
+      previewTransform: normalizedTransform(target.transform),
+      startPointer: pointer,
+      startAngle: Math.atan2(pointer.y - center.y, pointer.x - center.x),
+      startDistance: Math.max(1, distanceBetween(pointer, center)),
+      handle,
+      center,
+      pointerId: event.pointerId,
+      moved: false,
+      previousKeyframeDraft,
+      previousKeyframeDraftKey: keyframeDraftKey,
+      previousMotionTransformDraft: motionTransformDraft ? { ...motionTransformDraft, value: { ...motionTransformDraft.value } } : null,
+    };
+    gestureMode = 'transform';
+    return true;
+  }
+  function updateFrameTransform(event) {
+    const state = frameTransformState;
+    if (!state || state.pointerId !== event.pointerId) return;
+    const pointer = transformPointFromEvent(event);
+    const deltaX = pointer.x - state.startPointer.x;
+    const deltaY = pointer.y - state.startPointer.y;
+    if (Math.hypot(deltaX, deltaY) > 0.5) state.moved = true;
+    let next = { ...state.startTransform };
+    if (state.handle === 'move') {
+      next.x += deltaX;
+      next.y += deltaY;
+    } else if (state.handle === 'rotate') {
+      let angleDelta = Math.atan2(pointer.y - state.center.y, pointer.x - state.center.x) - state.startAngle;
+      while (angleDelta > Math.PI) angleDelta -= Math.PI * 2;
+      while (angleDelta < -Math.PI) angleDelta += Math.PI * 2;
+      next.rotation += angleDelta * 180 / Math.PI;
+    } else {
+      const nextDistance = Math.max(1, distanceBetween(pointer, state.center));
+      next.scale *= nextDistance / state.startDistance;
+    }
+    state.previewTransform = normalizedTransform(next);
+    if (state.kind === 'layer') {
+      keyframeDraft = removeParentTransform(state.previewTransform, state.parentTransform);
+      keyframeDraftKey = keyframeDraftIdentity(activeClip(), activeSublayer(), current);
+    } else {
+      motionTransformDraft = { clipId: state.clipId, frame: state.frame, value: state.previewTransform };
+    }
+    if (timelineMode === 'clips') renderComposition(globalPlaybackFrame);
+    else drawMain();
+  }
+  function cancelFrameTransform() {
+    const state = frameTransformState;
+    if (!state) return;
+    frameTransformState = null;
+    keyframeDraft = state.previousKeyframeDraft;
+    keyframeDraftKey = state.previousKeyframeDraftKey;
+    motionTransformDraft = state.previousMotionTransformDraft;
+    if (timelineMode === 'clips') renderComposition(globalPlaybackFrame);
+    else drawMain();
+  }
+  function finishFrameTransform(event) {
+    const state = frameTransformState;
+    if (!state) return;
+    updateFrameTransform(event);
+    frameTransformState = null;
+    if (!state.moved) {
+      keyframeDraft = state.previousKeyframeDraft;
+      keyframeDraftKey = state.previousKeyframeDraftKey;
+      motionTransformDraft = state.previousMotionTransformDraft;
+      if (timelineMode === 'clips') renderComposition(globalPlaybackFrame);
+      else drawMain();
+      return;
+    }
+    if (state.kind === 'layer') {
+      const clip = clips.find((item) => item.id === state.clipId);
+      const layer = clip && getClipSublayers(clip).find((item) => item.id === state.sublayerId);
+      if (!clip || !layer) {
+        keyframeDraft = state.previousKeyframeDraft;
+        keyframeDraftKey = state.previousKeyframeDraftKey;
+        motionTransformDraft = state.previousMotionTransformDraft;
+        return;
+      }
+      keyframeDraft = removeParentTransform(state.previewTransform, state.parentTransform);
+      keyframeDraftKey = keyframeDraftIdentity(clip, layer, state.frame);
+      saveCurrentKeyframe();
+    } else {
+      const clip = clips.find((item) => item.id === state.clipId && item.type === 'motion');
+      if (!clip) {
+        keyframeDraft = state.previousKeyframeDraft;
+        keyframeDraftKey = state.previousKeyframeDraftKey;
+        motionTransformDraft = state.previousMotionTransformDraft;
+        return;
+      }
+      motionEditorFrame = state.frame;
+      globalPlaybackFrame = (Number(clip.start) || 0) + state.frame;
+      motionTransformDraft = { clipId: clip.id, frame: state.frame, value: state.previewTransform };
+      saveMotionKeyframe(clip);
+    }
   }
 
   function setStrokeStyle(context) {
@@ -1434,12 +2318,12 @@ import { Share } from '@capacitor/share';
     pctx.strokeStyle = color;
     pctx.globalAlpha = opacity;
     pctx.beginPath();
-    if (tool === 'line') {
+    if (shapeType === 'line') {
       pctx.moveTo(startPoint.x, startPoint.y);
       pctx.lineTo(to.x, to.y);
-    } else if (tool === 'rectangle') {
+    } else if (shapeType === 'rectangle') {
       pctx.rect(startPoint.x, startPoint.y, to.x - startPoint.x, to.y - startPoint.y);
-    } else if (tool === 'ellipse') {
+    } else if (shapeType === 'ellipse') {
       pctx.ellipse((startPoint.x + to.x) / 2, (startPoint.y + to.y) / 2,
         Math.abs(to.x - startPoint.x) / 2, Math.abs(to.y - startPoint.y) / 2, 0, 0, Math.PI * 2);
     }
@@ -1494,6 +2378,7 @@ import { Share } from '@capacitor/share';
   }
   function beginPinchGesture() {
     if (gestureMode === 'pinch') return;
+    if (frameTransformState) cancelFrameTransform();
     if (drawing && strokeFrameSnapshot) {
       frames[current] = strokeFrameSnapshot;
       undoStack = undoStackBeforeStroke;
@@ -1676,9 +2561,12 @@ import { Share } from '@capacitor/share';
     if (isPlaying || event.target.closest('button,input,canvas:not(#artCanvas)')) return;
     const location = point(event);
     const insideCanvas = location.x >= 0 && location.y >= 0 && location.x < W && location.y < H;
-    if (timelineMode === 'clips' && insideCanvas && !navigationMode) return;
+    const canTransform = tool === 'moveFrame'
+      && ((timelineMode === 'frames' && isEditableClip(activeClip()))
+        || (timelineMode === 'clips' && activeClip()?.type === 'motion'));
+    if (timelineMode === 'clips' && insideCanvas && !navigationMode && !canTransform) return;
     const startedOnSurroundingSpace = !insideCanvas || event.target === $('#stageWrap');
-    const shouldPan = navigationMode || startedOnSurroundingSpace;
+    const shouldPan = navigationMode || (startedOnSurroundingSpace && !canTransform);
     $('#stageWrap').setPointerCapture(event.pointerId);
     activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (activePointers.size >= 2) {
@@ -1692,6 +2580,10 @@ import { Share } from '@capacitor/share';
         ? 'MOVER · arrastra desde el espacio exterior al lienzo'
         : 'MOVER · arrastra para desplazar el lienzo');
       applyCameraView();
+      return;
+    }
+    if (tool === 'moveFrame') {
+      beginFrameTransform(event);
       return;
     }
     if (tool === 'fill') {
@@ -1715,6 +2607,10 @@ import { Share } from '@capacitor/share';
       applyCameraView();
       return;
     }
+    if (gestureMode === 'transform' && frameTransformState?.pointerId === event.pointerId) {
+      updateFrameTransform(event);
+      return;
+    }
     if (!drawing || drawPointerId !== event.pointerId) return;
     const rawLocation = point(event);
     if (tool === 'brush' || tool === 'eraser') {
@@ -1733,7 +2629,7 @@ import { Share } from '@capacitor/share';
     if (!drawing || drawPointerId !== event.pointerId) return;
     drawing = false;
     drawPointerId = null;
-    if (['line', 'rectangle', 'ellipse'].includes(tool)) {
+    if (tool === 'shape') {
       renderShape(point(event));
       ctx.drawImage(preview, 0, 0);
       pctx.clearRect(0, 0, W, H);
@@ -1751,6 +2647,13 @@ import { Share } from '@capacitor/share';
   }
   function endPointer(event) {
     const wasPinching = gestureMode === 'pinch';
+    if (gestureMode === 'transform' && frameTransformState?.pointerId === event.pointerId) {
+      if (event.type === 'pointercancel') cancelFrameTransform();
+      else finishFrameTransform(event);
+      activePointers.delete(event.pointerId);
+      if (activePointers.size === 0) gestureMode = 'none';
+      return;
+    }
     activePointers.delete(event.pointerId);
     if (wasPinching) {
       if (activePointers.size < 2) {
@@ -1789,6 +2692,10 @@ import { Share } from '@capacitor/share';
       }
       if (button.dataset.tool === 'fill' && fillHoldTriggered) {
         fillHoldTriggered = false;
+        return;
+      }
+      if (button.dataset.tool === 'shape' && shapeHoldTriggered) {
+        shapeHoldTriggered = false;
         return;
       }
       setTool(button.dataset.tool);
@@ -1974,20 +2881,44 @@ import { Share } from '@capacitor/share';
   });
 
   $('#addFrameBtn').addEventListener('click', () => {
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    const totalDuration = layer ? sublayerTimelineDuration(clip, layer) : frames.length;
+    if (frames.length >= 2400 || totalDuration >= clipFrameBudget(clip)) return notify('El clip ya alcanzó el límite de 2400 fotogramas');
     pushHistory();
-    frames.splice(current + 1, 0, blankFrame());
     current += 1;
+    insertActiveFrame(current, blankFrame(), 1);
+    selectedStretchFrames = stretchFrameEnabled ? new Set([current]) : new Set();
+    keyframeDraft = null;
+    keyframeDraftKey = '';
+    syncFramePlaybackPosition();
     drawMain();
     syncFrameData();
     persist();
     notify('Nuevo fotograma listo');
   });
   $('#duplicateFrameBtn').addEventListener('click', () => {
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    const durations = layer ? getSublayerDurations(clip, layer) : frames.map(() => 1);
+    const totalDuration = durations.reduce((sum, value) => sum + value, 0);
+    const remainingDuration = clipFrameBudget(clip) - totalDuration;
+    if (frames.length >= 2400 || remainingDuration < 1) return notify('El clip ya alcanzó el límite de 2400 fotogramas');
     pushHistory();
+    const exposure = Math.min(durations[current] || 1, remainingDuration);
+    const duplicatedTransform = layer?.keyframes?.length ? transformAtFrame(layer, current) : null;
     const clone = makeCanvas();
     clone.getContext('2d').drawImage(frames[current], 0, 0);
-    frames.splice(current + 1, 0, clone);
     current += 1;
+    insertActiveFrame(current, clone, exposure);
+    if (layer && duplicatedTransform) {
+      layer.keyframes.push({ frame: current, ...duplicatedTransform });
+      layer.keyframes.sort((a, b) => a.frame - b.frame);
+    }
+    selectedStretchFrames = stretchFrameEnabled ? new Set([current]) : new Set();
+    keyframeDraft = null;
+    keyframeDraftKey = '';
+    syncFramePlaybackPosition();
     drawMain();
     syncFrameData();
     persist();
@@ -1996,8 +2927,12 @@ import { Share } from '@capacitor/share';
   $('#deleteFrameBtn').addEventListener('click', () => {
     if (frames.length <= 1) return notify('Debe quedar al menos un fotograma');
     pushHistory();
-    frames.splice(current, 1);
+    removeActiveFrame(current);
     current = Math.min(current, frames.length - 1);
+    selectedStretchFrames = stretchFrameEnabled ? new Set([current]) : new Set();
+    keyframeDraft = null;
+    keyframeDraftKey = '';
+    syncFramePlaybackPosition();
     drawMain();
     syncFrameData();
     persist();
@@ -2022,6 +2957,7 @@ import { Share } from '@capacitor/share';
     $('#clipTypeMenu').hidden = !$('#clipTypeMenu').hidden;
   });
   $('#addAnimationClipBtn').addEventListener('click', addAnimationClip);
+  $('#addMotionClipBtn').addEventListener('click', addMotionClip);
   $('#addVideoClipBtn').addEventListener('click', addVideoClip);
   $('#addBackgroundClipBtn').addEventListener('click', () => addAssetClip('background'));
   $('#addReferenceClipBtn').addEventListener('click', () => addReferenceClip(false));
@@ -2071,20 +3007,67 @@ import { Share } from '@capacitor/share';
   $('#keyframeEditor').addEventListener('input', updateKeyframeDraftFromControls);
   $('#keyframeApplyBtn').addEventListener('click', saveCurrentKeyframe);
   $('#keyframeDeleteBtn').addEventListener('click', deleteCurrentKeyframe);
-  $('#keyframesSettingToggle').addEventListener('change', (event) => {
-    keyframesEnabled = event.target.checked;
-    keyframeDraft = null;
-    keyframeDraftKey = '';
-    if (timelineMode === 'clips') {
-      renderComposition(globalPlaybackFrame);
-      renderClips();
-    } else {
-      drawMain();
-      syncFrameData();
-    }
-    if (!$('#sublayersModal').hidden) renderSublayers();
+  $('#stretchFrameBtn').addEventListener('click', openStretchFrameEditor);
+  $('#stretchFrameRange').addEventListener('input', (event) => {
+    const exposure = Math.max(1, Number(event.target.value) || 1);
+    $('#stretchFrameValue').textContent = `${exposure} ${exposure === 1 ? 'fotograma' : 'fotogramas'}`;
+  });
+  $('#stretchFrameApplyBtn').addEventListener('click', () => applyFrameExposureToSelection(false));
+  $('#stretchFrameApplyAllBtn').addEventListener('click', () => applyFrameExposureToSelection(true));
+  $('#closeStretchFrame').addEventListener('click', () => { $('#stretchFrameModal').hidden = true; });
+  $('#stretchFrameModal').addEventListener('click', (event) => {
+    if (event.target.id === 'stretchFrameModal') event.currentTarget.hidden = true;
+  });
+  $('#stretchFrameSettingToggle').addEventListener('change', (event) => {
+    stretchFrameEnabled = event.target.checked;
+    if (!stretchFrameEnabled) selectedStretchFrames.clear();
+    updateFrameEditorControls();
+    syncFrameData();
     persist();
-    notify(keyframesEnabled ? 'Keyframes Beta activados' : 'Keyframes Beta desactivados');
+    notify(stretchFrameEnabled ? 'Estirar Frame (Beta) activado' : 'Estirar Frame (Beta) desactivado');
+  });
+  $('#motionTargets').addEventListener('change', (event) => {
+    const checkbox = event.target.closest('[data-motion-target-clip]');
+    const clip = activeClip();
+    if (!checkbox || clip?.type !== 'motion') return;
+    const key = `${checkbox.dataset.motionTargetClip}:${checkbox.dataset.motionTargetLayer}`;
+    const selected = new Map(motionTargetsFor(clip).map((target) => [`${target.clipId}:${target.sublayerId}`, target]));
+    if (checkbox.checked) selected.set(key, { clipId: checkbox.dataset.motionTargetClip, sublayerId: checkbox.dataset.motionTargetLayer });
+    else selected.delete(key);
+    pushHistory();
+    clip.targets = [...selected.values()];
+    renderMotionTargets(clip);
+    renderComposition(globalPlaybackFrame);
+    persist();
+  });
+  $('#motionSelectAllBtn').addEventListener('click', () => {
+    const clip = activeClip();
+    if (clip?.type !== 'motion') return;
+    const all = clips.filter((item) => item.type === 'animation').flatMap((item) =>
+      getClipSublayers(item).map((layer) => ({ clipId: item.id, sublayerId: layer.id })));
+    pushHistory();
+    clip.targets = clip.targets?.length === all.length ? [] : all;
+    renderMotionEditor(clip);
+    renderComposition(globalPlaybackFrame);
+    persist();
+  });
+  $('#motionFrameRange').addEventListener('input', (event) => setMotionEditorFrame(Number(event.target.value)));
+  $('#motionTimelineTrack').addEventListener('click', (event) => {
+    const clip = activeClip();
+    if (clip?.type !== 'motion') return;
+    const marker = event.target.closest('[data-motion-frame]');
+    const viewport = $('#motionTimelineViewport');
+    const rect = $('#motionTimelineTrack').getBoundingClientRect();
+    const frame = marker ? Number(marker.dataset.motionFrame)
+      : Math.floor((event.clientX - rect.left + viewport.scrollLeft) / 24);
+    setMotionEditorFrame(frame);
+  });
+  $('#motionTransformControls').addEventListener('input', updateMotionTransformDraftFromControls);
+  $('#motionSaveKeyframeBtn').addEventListener('click', () => saveMotionKeyframe());
+  $('#motionDeleteKeyframeBtn').addEventListener('click', deleteMotionKeyframe);
+  $('#closeMotionEditor').addEventListener('click', () => { $('#motionEditorModal').hidden = true; });
+  $('#motionEditorModal').addEventListener('click', (event) => {
+    if (event.target.id === 'motionEditorModal') event.currentTarget.hidden = true;
   });
   $('#clipAssetInput').addEventListener('change', (event) => {
     const file = event.target.files?.[0];
@@ -2109,7 +3092,7 @@ import { Share } from '@capacitor/share';
         probe.preload = 'metadata';
         probe.onloadedmetadata = () => {
           clip.sourceDuration = Number.isFinite(probe.duration) ? probe.duration : 0;
-          clip.duration = Math.max(1, Math.min(2400, Math.ceil((clip.sourceDuration || 1) * fps)));
+          clip.duration = Math.max(1, Math.min(clipFrameBudget(clip), Math.ceil((clip.sourceDuration || 1) * fps)));
           renderClips();
           persist();
         };
@@ -2149,7 +3132,13 @@ import { Share } from '@capacitor/share';
     }
     const viewport = $('#framesViewport');
     const rect = viewport.getBoundingClientRect();
-    globalPlaybackFrame = Math.max(0, Math.floor((event.clientX - rect.left + viewport.scrollLeft) / 59));
+    globalPlaybackFrame = Math.max(0, Math.floor((event.clientX - rect.left + viewport.scrollLeft) / timelineUnit()));
+    if (activeClip()?.type === 'motion') {
+      motionEditorFrame = Math.max(0, Math.min(Math.max(1, Number(activeClip().duration) || 1) - 1,
+        globalPlaybackFrame - (Number(activeClip().start) || 0)));
+      motionTransformDraft = null;
+      if (!$('#motionEditorModal').hidden) renderMotionEditor(activeClip());
+    }
     renderComposition(globalPlaybackFrame);
     renderClips();
   });
@@ -2176,10 +3165,12 @@ import { Share } from '@capacitor/share';
     if (clipResizeState) {
       const clip = clips.find((item) => item.id === clipResizeState.id);
       if (!clip) return;
-      const duration = Math.max(1, Math.min(clip?.type === 'animation' ? 240 : 2400, Math.round(clipResizeState.duration + (event.clientX - clipResizeState.startX) / 59)));
+      const unit = timelineUnit();
+      const duration = Math.max(1, Math.min(clipFrameBudget(clip),
+        Math.round(clipResizeState.duration + (event.clientX - clipResizeState.startX) / unit)));
       const block = $('#clipsTrack').querySelector(`[data-clip-id="${CSS.escape(clip.id)}"]`);
       if (block) {
-        block.style.width = `${Math.max(49, duration * 59 - 4)}px`;
+        block.style.width = `${Math.max(unit - 7, duration * unit - 4)}px`;
         const label = block.querySelector('small');
         if (label) label.textContent = `${duration}f`;
       }
@@ -2192,12 +3183,14 @@ import { Share } from '@capacitor/share';
       const deltaY = event.clientY - clipMoveState.startY;
       if (Math.hypot(deltaX, deltaY) > 5) clipMoveState.moved = true;
       if (!clipMoveState.moved) return;
-      clip.start = Math.max(0, Math.min(2399, clipMoveState.startFrame + Math.round(deltaX / 59)));
+      const clipDuration = Math.max(1, Math.min(2400, Number(clip.duration) || 1));
+      const maxStart = Math.max(0, 2400 - clipDuration);
+      clip.start = Math.max(0, Math.min(maxStart, clipMoveState.startFrame + Math.round(deltaX / timelineUnit())));
       if (clip.type !== 'background') {
         const trackRect = $('#clipsTrack').getBoundingClientRect();
         clip.layer = Math.max(0, Math.min(32, Math.floor((event.clientY - trackRect.top) / 36)));
       }
-      block.style.left = `${clip.start * 59}px`;
+      block.style.left = `${clip.start * timelineUnit()}px`;
       block.style.top = `${clip.layer * 36 + 4}px`;
       $('#clipsTrack').style.height = `${Math.max(1, ...clips.map((item) => (Number(item.layer) || 0) + 1)) * 36}px`;
     }
@@ -2205,7 +3198,8 @@ import { Share } from '@capacitor/share';
   window.addEventListener('pointerup', (event) => {
     if (clipResizeState) {
       const clip = clips.find((item) => item.id === clipResizeState.id);
-      const duration = Math.max(1, Math.min(clip?.type === 'animation' ? 240 : 2400, Math.round(clipResizeState.duration + (event.clientX - clipResizeState.startX) / 59)));
+      const duration = Math.max(1, Math.min(clipFrameBudget(clip),
+        Math.round(clipResizeState.duration + (event.clientX - clipResizeState.startX) / timelineUnit())));
       clipResizeState = null;
       document.body.classList.remove('clips-track-resize-active');
       if (clip) applyClipDuration(clip, duration);
@@ -2295,8 +3289,9 @@ import { Share } from '@capacitor/share';
       if (localFrame < 0 || localFrame >= duration) return;
       getClipSublayers(clip).forEach((layer) => drawSublayerFrame(ctx, clip, layer, frameNumber));
     });
+    drawFrameTransformOverlay();
     if (timelineMode === 'clips') {
-      playhead.style.left = `${frameNumber * 59 + 28}px`;
+      playhead.style.left = `${frameNumber * timelineUnit() + timelineUnit() / 2}px`;
       if (isPlaying) syncAudioToFrame(frameNumber);
     }
   }
@@ -2309,34 +3304,97 @@ import { Share } from '@capacitor/share';
       image.addEventListener('error', () => resolve(null), { once: true });
     });
   }
-  async function drawAnimationClipForExport(context, clip, localFrame) {
-    if (localFrame < 0 || localFrame >= (Number(clip.duration) || sublayerFramesCount(clip))) return;
-    for (const layer of getClipSublayers(clip)) {
-      if (!layer.visible) continue;
-      const layerFrames = getSublayerFrames(clip, layer);
-      if (!layerFrames.length) continue;
-      const data = layerFrames[Math.min(localFrame, layerFrames.length - 1)];
-      const image = data && await waitForImage(data);
-      if (image) drawTransformedImage(context, image, transformAtFrame(layer, localFrame), Math.max(0, Math.min(1, Number(layer.opacity) || 0)));
+  function currentCompositeFrame() {
+    if (timelineMode === 'frames' && activeClip()?.type === 'animation') {
+      const clip = activeClip();
+      return (Number(clip.start) || 0) + sublayerFrameStartTime(clip, activeSublayer(clip), current);
+    }
+    return Math.max(0, Math.floor(globalPlaybackFrame));
+  }
+  async function renderExportFrame(context, frameNumber, opaque = false) {
+    context.clearRect(0, 0, W, H);
+    if (opaque) {
+      context.fillStyle = '#fff';
+      context.fillRect(0, 0, W, H);
+    }
+    const backgrounds = clips.filter((clip) => clip.type === 'background' && clip.mediaData)
+      .sort((a, b) => (Number(a.layer) || 0) - (Number(b.layer) || 0));
+    for (const clip of backgrounds) {
+      const image = await waitForImage(clip.mediaData);
+      if (image) context.drawImage(image, 0, 0, W, H);
+    }
+    const animations = clips.filter((clip) => clip.type === 'animation')
+      .sort((a, b) => (Number(a.layer) || 0) - (Number(b.layer) || 0));
+    for (const clip of animations) {
+      const localTime = Math.floor(frameNumber - (Number(clip.start) || 0));
+      const duration = Number(clip.duration) || clipTimelineDuration(clip);
+      if (localTime < 0 || localTime >= duration) continue;
+      for (const layer of getClipSublayers(clip)) {
+        if (!layer.visible) continue;
+        const layerFrames = getSublayerFrames(clip, layer);
+        if (!layerFrames.length) continue;
+        const frameIndex = sublayerFrameIndexAtTime(clip, layer, localTime);
+        const image = await waitForImage(layerFrames[frameIndex]);
+        if (!image) continue;
+        const layerTransform = transformAtFrame(layer, frameIndex);
+        const motionTransform = motionTransformForLayer(clip, layer, frameNumber);
+        drawTransformedImage(context, image, composeTransforms(layerTransform, motionTransform),
+          Math.max(0, Math.min(1, Number(layer.opacity) || 0)));
+      }
     }
   }
   async function exportCompositeData() {
     saveActiveClipFrames();
     const canvas = makeCanvas();
-    const context = canvas.getContext('2d');
-    for (const clip of clips.filter((item) => item.type === 'background').sort((a, b) => (a.layer || 0) - (b.layer || 0))) {
-      const image = await waitForImage(clip.mediaData);
-      if (image) context.drawImage(image, 0, 0, W, H);
-    }
-    if (timelineMode === 'frames' && activeClip()?.type === 'animation') {
-      await drawAnimationClipForExport(context, activeClip(), current);
-    } else {
-      const compositionFrame = globalPlaybackFrame;
-      for (const clip of clips.filter((item) => item.type === 'animation').sort((a, b) => (a.layer || 0) - (b.layer || 0))) {
-        await drawAnimationClipForExport(context, clip, Math.floor(compositionFrame - (Number(clip.start) || 0)));
-      }
-    }
+    await renderExportFrame(canvas.getContext('2d'), currentCompositeFrame());
     return canvas.toDataURL('image/png');
+  }
+  function audioDataUrlToBuffer(dataUrl) {
+    const separator = dataUrl.indexOf(',');
+    if (separator < 0) throw new Error('Audio sin datos');
+    const binary = atob(dataUrl.slice(separator + 1));
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+    return bytes.buffer;
+  }
+  async function prepareAudioTracks(totalFrames) {
+    const sources = clips.filter((clip) => clip.type === 'audio' && clip.mediaData);
+    if (!sources.length) return [];
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) return [];
+    let audioContext;
+    try {
+      if (!await canEncodeAudio('aac')) return [];
+      audioContext = new AudioContextClass();
+      const durationSeconds = totalFrames / fps;
+      const prepared = [];
+      for (const clip of sources) {
+        const startFrame = Math.max(0, Math.floor(Number(clip.start) || 0));
+        if (startFrame >= totalFrames) continue;
+        const start = startFrame / fps;
+        const remaining = Math.min(Number(clip.duration) || durationSeconds * fps, totalFrames - startFrame) / fps;
+        if (remaining <= 0) continue;
+        try {
+          const decoded = await audioContext.decodeAudioData(audioDataUrlToBuffer(clip.mediaData));
+          const seconds = Math.min(decoded.duration, remaining);
+          const sampleCount = Math.max(1, Math.min(decoded.length, Math.floor(seconds * decoded.sampleRate)));
+          const trimmed = audioContext.createBuffer(decoded.numberOfChannels, sampleCount, decoded.sampleRate);
+          for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
+            trimmed.copyToChannel(decoded.getChannelData(channel).subarray(0, sampleCount), channel);
+          }
+          const source = new AudioBufferSource({ codec: 'aac', quality: new Quality('medium') }, { startTimestamp: start });
+          prepared.push({ clip, source, buffer: trimmed });
+        } catch (error) {
+          console.warn(`No se pudo preparar el audio ${clip.name} para MP4.`, error);
+        }
+      }
+      return prepared;
+    } catch (error) {
+      console.warn('No se pudieron exportar las pistas de audio a MP4.', error);
+      return [];
+    } finally {
+      if (audioContext) audioContext.close().catch(() => {});
+    }
   }
   function syncAudioToFrame(frameNumber) {
     const audioClips = clips.filter((clip) => clip.type === 'audio' && clip.mediaData);
@@ -2369,9 +3427,10 @@ import { Share } from '@capacitor/share';
       selected.current = current;
       if (layer) layer.current = current;
     }
-    $('#frameStatus').textContent = `${layer ? `${layer.name} · ` : ''}Fotograma ${current + 1} de ${frames.length}`;
+    const exposure = layer ? getSublayerDurations(selected, layer)[current] || 1 : 1;
+    $('#frameStatus').textContent = `${layer ? `${layer.name} · ` : ''}Fotograma ${current + 1} de ${frames.length} · ${exposure}f`;
     framesRow.querySelectorAll('.frame-cell').forEach((cell, index) => cell.classList.toggle('selected', index === current));
-    playhead.style.left = `${framePlaybackCursor * 59 + 28}px`;
+    playhead.style.left = `${framePlaybackCursor * timelineUnit() + timelineUnit() / 2}px`;
     updateFrameEditorControls();
     if (!$('#sublayersModal').hidden) renderKeyframeEditor();
   }
@@ -2382,10 +3441,11 @@ import { Share } from '@capacitor/share';
       return;
     }
     const selected = activeClip();
-    const clipDuration = Math.max(frames.length, Number(selected?.duration) || frames.length);
+    const layer = activeSublayer(selected);
+    const clipDuration = Math.max(sublayerTimelineDuration(selected, layer), Number(selected?.duration) || 1);
     framePlaybackCursor = (framePlaybackCursor + 1) % clipDuration;
-    current = Math.min(framePlaybackCursor, frames.length - 1);
-    if (selected?.type === 'animation') globalPlaybackFrame = (Number(selected.start) || 0) + framePlaybackCursor;
+    current = sublayerFrameIndexAtTime(selected, layer, framePlaybackCursor);
+    if (isEditableClip(selected)) globalPlaybackFrame = (Number(selected.start) || 0) + framePlaybackCursor;
     drawMain();
     updatePlaybackFrameView();
   }
@@ -2422,7 +3482,11 @@ import { Share } from '@capacitor/share';
       stopPlayback();
       return;
     }
-    if (timelineMode === 'frames') framePlaybackCursor = current;
+    if (timelineMode === 'frames') {
+      const clip = activeClip();
+      const layer = activeSublayer(clip);
+      framePlaybackCursor = layer ? sublayerFrameStartTime(clip, layer, current) : current;
+    }
     isPlaying = true;
     syncFrameData();
     startPlaybackTimer();
@@ -2436,30 +3500,146 @@ import { Share } from '@capacitor/share';
     const file = await Filesystem.writeFile({ path: name, data, directory: Directory.Cache });
     await Share.share({ title: name, text: 'Creado con Lig Animación 2D', files: [file.uri], dialogTitle: 'Compartir archivo' });
   }
-  $('#exportBtn').addEventListener('click', async () => {
-    const exportFrame = timelineMode === 'clips' ? globalPlaybackFrame : current;
-    const name = `${safeFileName(projectName)}-fotograma-${String(exportFrame + 1).padStart(2, '0')}.png`;
-    const dataUrl = await exportCompositeData();
-    if (Capacitor.isNativePlatform()) {
-      try {
+  function bytesToBase64(value) {
+    const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+    let binary = '';
+    for (let index = 0; index < bytes.length; index += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+    }
+    return btoa(binary);
+  }
+  function setExportStatus(message) {
+    const status = $('#exportStatus');
+    if (status) status.textContent = message;
+  }
+  async function exportPng() {
+    if (exportInProgress) return;
+    exportInProgress = true;
+    const frame = currentCompositeFrame();
+    const name = `${safeFileName(projectName)}-fotograma-${String(frame + 1).padStart(2, '0')}.png`;
+    try {
+      const dataUrl = await exportCompositeData();
+      if (Capacitor.isNativePlatform()) {
         await shareFile(name, dataUrl.split(',')[1]);
         notify('Fotograma listo para compartir o guardar');
-      } catch (error) {
-        notify('No se pudo compartir el fotograma');
+      } else {
+        const link = document.createElement('a');
+        link.download = name;
+        link.href = dataUrl;
+        link.click();
+        notify('Fotograma exportado como PNG');
       }
-    } else {
-      const link = document.createElement('a');
-      link.download = name;
-      link.href = dataUrl;
-      link.click();
-      notify('Fotograma exportado como PNG');
+    } catch (error) {
+      console.error(error);
+      notify('No se pudo exportar el fotograma');
+    } finally {
+      exportInProgress = false;
+      $('#exportMenu').hidden = true;
+      $('#exportBtn').setAttribute('aria-expanded', 'false');
+    }
+  }
+  async function exportMp4() {
+    if (exportInProgress) return;
+    exportInProgress = true;
+    let output = null;
+    let finalized = false;
+    const exportButton = $('#exportBtn');
+    const pngButton = $('#exportPngBtn');
+    const mp4Button = $('#exportMp4Btn');
+    [exportButton, pngButton, mp4Button].forEach((button) => { button.disabled = true; });
+    if (isPlaying) stopPlayback();
+    saveActiveClipFrames();
+    const totalFrames = Math.max(1, timelineLength());
+    const exportFps = Math.max(1, Number(fps) || 12);
+    const target = new BufferTarget();
+    const audioTracks = [];
+    try {
+      setExportStatus(`Preparando ${totalFrames} fotogramas…`);
+      if (!await canEncodeVideo('avc')) throw new Error('Este dispositivo no admite codificación de vídeo H.264.');
+      const preparedAudio = await prepareAudioTracks(totalFrames);
+      const videoCanvas = makeCanvas();
+      const videoSource = new CanvasSource(videoCanvas, {
+        codec: 'avc', quality: new Quality('medium'), keyFrameInterval: 2,
+      });
+      output = new Output({ format: new Mp4OutputFormat(), target });
+      output.addVideoTrack(videoSource, { name: projectName });
+      preparedAudio.forEach((track) => {
+        output.addAudioTrack(track.source, { name: track.clip.name });
+        audioTracks.push(track);
+      });
+      await output.start();
+      const audioWork = Promise.all(audioTracks.map(async ({ source, buffer, clip }) => {
+        try {
+          await source.add(buffer);
+          source.close();
+        } catch (error) {
+          console.warn(`No se pudo codificar la pista ${clip.name}.`, error);
+          throw error;
+        }
+      }));
+      const context = videoCanvas.getContext('2d');
+      for (let frame = 0; frame < totalFrames; frame++) {
+        await renderExportFrame(context, frame, true);
+        await videoSource.add(frame / exportFps, 1 / exportFps);
+        if (frame % 8 === 0 || frame === totalFrames - 1) {
+          setExportStatus(`Renderizando MP4 · ${Math.floor((frame + 1) / totalFrames * 100)}%`);
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+      }
+      videoSource.close();
+      await audioWork;
+      setExportStatus('Finalizando MP4…');
+      await output.finalize();
+      finalized = true;
+      const buffer = target.buffer;
+      if (!buffer) throw new Error('El MP4 quedó vacío.');
+      const name = `${safeFileName(projectName)}.mp4`;
+      if (Capacitor.isNativePlatform()) {
+        await shareFile(name, bytesToBase64(buffer));
+        notify('MP4 listo para compartir o guardar');
+      } else {
+        const url = URL.createObjectURL(new Blob([buffer], { type: 'video/mp4' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = name;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        notify('Animación exportada como MP4');
+      }
+    } catch (error) {
+      console.error('Error al exportar MP4:', error);
+      notify(error?.message?.includes('H.264')
+        ? 'Este dispositivo no permite exportar MP4 con H.264'
+        : 'No se pudo generar el MP4. Revisa la compatibilidad del navegador.');
+    } finally {
+      if (output && !finalized) await output.cancel().catch(() => {});
+      [exportButton, pngButton, mp4Button].forEach((button) => { button.disabled = false; });
+      exportInProgress = false;
+      setExportStatus('');
+      $('#exportMenu').hidden = true;
+      exportButton.setAttribute('aria-expanded', 'false');
+    }
+  }
+  $('#exportBtn').addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (exportInProgress) return;
+    const menu = $('#exportMenu');
+    menu.hidden = !menu.hidden;
+    event.currentTarget.setAttribute('aria-expanded', String(!menu.hidden));
+  });
+  $('#exportPngBtn').addEventListener('click', exportPng);
+  $('#exportMp4Btn').addEventListener('click', exportMp4);
+  document.addEventListener('pointerdown', (event) => {
+    if (!event.target.closest('.export-menu-wrap')) {
+      $('#exportMenu').hidden = true;
+      $('#exportBtn').setAttribute('aria-expanded', 'false');
     }
   });
   function currentProjectFile() {
     updateActiveRecord();
     return {
       format: 'lig-animation-project', version: 1, id: activeProjectId, name: projectName,
-      width: W, height: H, fps, current, fillTolerance, activeClipId, activeSublayerId, keyframesEnabled,
+      width: W, height: H, fps, current, fillTolerance, activeClipId, activeSublayerId, stretchFrameEnabled,
       brush: { size, opacity, smoothing, tip: brushTip, color }, frames: frames.map(frameData),
       clips: clips.map(cloneClipRecord),
     };
@@ -2501,10 +3681,11 @@ import { Share } from '@capacitor/share';
   }
   function newProjectRecord(name, frameCanvases = [blankFrame()], projectFps = 12) {
     const id = createId();
-    const savedFrames = frameCanvases.map(frameData);
-    const clip = makeAnimationClip('Animación 1', frameCanvases);
+    const cappedFrames = frameCanvases.slice(0, 2400);
+    const savedFrames = cappedFrames.map(frameData);
+    const clip = makeAnimationClip('Animación 1', cappedFrames);
     return {
-      id, name, fps: projectFps, current: 0, brush: defaultBrushSettings(), keyframesEnabled: false,
+      id, name, fps: projectFps, current: 0, brush: defaultBrushSettings(), stretchFrameEnabled: false,
       frames: [...savedFrames], clips: [clip], activeClipId: clip.id, activeSublayerId: clip.activeSublayerId, updatedAt: Date.now(),
     };
   }
@@ -2579,7 +3760,7 @@ import { Share } from '@capacitor/share';
   $('#openProjectsBtn').addEventListener('click', openProjects);
   $('#projectSettingsBtn').addEventListener('click', () => {
     $('#settingsProjectName').textContent = projectName;
-    $('#keyframesSettingToggle').checked = keyframesEnabled;
+    $('#stretchFrameSettingToggle').checked = stretchFrameEnabled;
     $('#projectSettingsModal').hidden = false;
   });
   $('#closeProjectSettings').addEventListener('click', () => { $('#projectSettingsModal').hidden = true; });
@@ -2611,8 +3792,9 @@ import { Share } from '@capacitor/share';
     projectName = record.name || 'Sin título';
     fps = Number(record.fps) || 12;
     fillTolerance = Number.isFinite(Number(record.fillTolerance)) ? Math.max(0, Math.min(100, Number(record.fillTolerance))) : 18;
-    keyframesEnabled = record.keyframesEnabled === true;
-    $('#keyframesSettingToggle').checked = keyframesEnabled;
+    stretchFrameEnabled = record.stretchFrameEnabled === true;
+    $('#stretchFrameSettingToggle').checked = stretchFrameEnabled;
+    selectedStretchFrames.clear();
     frames = incoming.length ? incoming : [blankFrame()];
     current = Math.max(0, Math.min(Number(record.current) || 0, frames.length - 1));
     clips = normalizeClipData(record.clips, record.frames || [], record.current);
@@ -2627,7 +3809,9 @@ import { Share } from '@capacitor/share';
       if (!frames.length) frames = [blankFrame()];
       current = Math.max(0, Math.min(Number(layer.current ?? loadedClip.current) || 0, frames.length - 1));
     }
-    globalPlaybackFrame = (Number(loadedClip?.start) || 0) + (loadedClip?.type === 'animation' ? current : 0);
+    const loadedLayer = isEditableClip(loadedClip) ? activeSublayer(loadedClip) : null;
+    framePlaybackCursor = loadedLayer ? sublayerFrameStartTime(loadedClip, loadedLayer, current) : current;
+    globalPlaybackFrame = (Number(loadedClip?.start) || 0) + (loadedClip?.type === 'animation' ? framePlaybackCursor : 0);
     keyframeDraft = null;
     keyframeDraftKey = '';
     applyProjectBrush(record.brush);
@@ -2749,7 +3933,7 @@ import { Share } from '@capacitor/share';
         brush: { ...defaultBrushSettings(), ...(data.brush || {}) },
         frames: data.frames, clips: Array.isArray(data.clips) ? data.clips : undefined,
         activeClipId: data.activeClipId, activeSublayerId: data.activeSublayerId,
-        keyframesEnabled: data.keyframesEnabled === true, fillTolerance: data.fillTolerance, updatedAt: Date.now(),
+        stretchFrameEnabled: data.stretchFrameEnabled === true, fillTolerance: data.fillTolerance, updatedAt: Date.now(),
       };
       projects.push(imported);
       await activateProject(imported.id);
@@ -2785,12 +3969,39 @@ import { Share } from '@capacitor/share';
   });
   function applyHistory(from, to) {
     if (!from.length) return;
-    to.push({ frames: cloneFrames(), current });
-    const state = from.pop();
+    if (isPlaying) stopPlayback();
+    const state = from[from.length - 1];
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    if (state.clipId !== (clip?.id || '') || state.sublayerId !== (layer?.id || '')) {
+      undoStack = [];
+      redoStack = [];
+      return notify('El historial se reinició al cambiar de clip o subcapa');
+    }
+    to.push(captureHistoryState());
+    from.pop();
     frames = state.frames;
-    current = Math.min(state.current, frames.length - 1);
-    drawMain();
+    current = Math.max(0, Math.min(Number(state.current) || 0, frames.length - 1));
+    framePlaybackCursor = Number.isFinite(Number(state.framePlaybackCursor)) ? Number(state.framePlaybackCursor) : current;
+    globalPlaybackFrame = Number.isFinite(Number(state.globalPlaybackFrame)) ? Number(state.globalPlaybackFrame) : globalPlaybackFrame;
+    selectedStretchFrames = new Set(state.selectedStretchFrames || []);
+    if (layer) {
+      setSublayerFrames(clip, layer, frames.map(frameData));
+      if (Array.isArray(state.frameDurations)) setSublayerDurations(clip, layer, state.frameDurations);
+      layer.keyframes = (state.keyframes || []).map((keyframe) => ({ ...keyframe }));
+      clip.duration = Math.max(Number(state.clipDuration) || 1, clipTimelineDuration(clip));
+    } else if (clip?.type === 'motion') {
+      clip.keyframes = (state.motionKeyframes || []).map((keyframe) => ({ ...keyframe }));
+      clip.targets = (state.motionTargets || []).map((target) => ({ ...target }));
+      motionTransformDraft = null;
+    }
+    keyframeDraft = null;
+    keyframeDraftKey = '';
+    if (clip?.type === 'motion' && !$('#motionEditorModal').hidden) renderMotionEditor(clip);
+    if (timelineMode === 'clips') renderComposition(globalPlaybackFrame);
+    else drawMain();
     syncFrameData();
+    renderClips();
     persist();
   }
   $('#undoBtn').addEventListener('click', () => applyHistory(undoStack, redoStack));
@@ -2814,6 +4025,10 @@ import { Share } from '@capacitor/share';
       $('#fillSettingsModal').hidden = true;
       $('#clipsModal').hidden = true;
       $('#clipTypeMenu').hidden = true;
+      $('#motionEditorModal').hidden = true;
+      $('#stretchFrameModal').hidden = true;
+      $('#shapeMenu').hidden = true;
+      $('#exportMenu').hidden = true;
       if (!$('#colorModal').hidden) closeColorPicker(true);
     }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
@@ -2843,9 +4058,10 @@ import { Share } from '@capacitor/share';
     if (key === 'b') setTool('brush');
     if (key === 'e') setTool('eraser');
     if (key === 'i') $('#imageInput').click();
-    if (key === 'l') setTool('line');
-    if (key === 'r') setTool('rectangle');
-    if (key === 'o') setTool('ellipse');
+    if (key === 'l') { setShapeType('line'); setTool('shape'); }
+    if (key === 'r') { setShapeType('rectangle'); setTool('shape'); }
+    if (key === 'o') { setShapeType('ellipse'); setTool('shape'); }
+    if (key === 'm') setTool('moveFrame');
     if (key === 'v') setNavigationMode(!navigationMode);
   });
   document.addEventListener('keyup', (event) => {
@@ -2853,16 +4069,26 @@ import { Share } from '@capacitor/share';
   });
 
   function normalizeClipData(inputClips, fallbackFrames = [], fallbackCurrent = 0) {
-    const types = new Set(['animation', 'video', 'background', 'reference', 'audio']);
+    const types = new Set(['animation', 'motion', 'video', 'background', 'reference', 'audio']);
     const validFrames = (value) => Array.isArray(value)
-      ? value.filter((frame) => typeof frame === 'string' && frame.startsWith('data:image/')) : [];
+      ? value.filter((frame) => typeof frame === 'string' && frame.startsWith('data:image/')).slice(0, 2400) : [];
+    const normalizedDurations = (saved, count) => normalizeFrameDurations(saved, count);
+    const normalizedKeyframes = (saved, maxFrame) => (Array.isArray(saved) ? saved : [])
+      .filter((keyframe) => keyframe && Number.isFinite(Number(keyframe.frame)))
+      .map((keyframe) => ({
+        frame: Math.max(0, Math.min(maxFrame, Math.floor(Number(keyframe.frame)))),
+        ...normalizedTransform(keyframe),
+      }))
+      .sort((a, b) => a.frame - b.frame);
     const blankData = frameData(blankFrame());
     const safeFallbackFrames = validFrames(fallbackFrames);
     if (!Array.isArray(inputClips)) inputClips = [];
     let cursor = 0;
-    const normalized = inputClips.filter((clip) => clip && types.has(clip.type)).map((clip, index) => {
+    const validClips = inputClips.filter((clip) => clip && types.has(clip.type));
+    const normalized = validClips.map((clip, index) => {
       const id = typeof clip.id === 'string' ? clip.id : createId();
       const savedStart = Number(clip.start);
+      const isMotion = clip.type === 'motion';
       const rawLayerData = isEditableClip(clip) && Array.isArray(clip.sublayers) ? clip.sublayers.filter(Boolean) : [];
       const rawBaseLayer = rawLayerData.find((layer) => layer.id === clip.baseSublayerId) || rawLayerData[0] || null;
       const baseSublayerId = typeof rawBaseLayer?.id === 'string' ? rawBaseLayer.id : createId();
@@ -2871,6 +4097,9 @@ import { Share } from '@capacitor/share';
         ? (legacyFrames.length ? legacyFrames : validFrames(rawBaseLayer?.frames).length ? validFrames(rawBaseLayer.frames)
           : clip.type === 'animation' && safeFallbackFrames.length ? [...safeFallbackFrames] : [blankData])
         : [];
+      const savedBaseDurations = Array.isArray(clip.frameDurations) && clip.frameDurations.length
+        ? clip.frameDurations : rawBaseLayer?.frameDurations;
+      const baseDurations = normalizedDurations(savedBaseDurations, baseFrames.length);
       const sublayers = [];
       const seenLayerIds = new Set();
       const sourceLayers = rawLayerData.length ? rawLayerData : [{ id: baseSublayerId, name: 'Capa 1', visible: true, opacity: 1, current: clip.current }];
@@ -2880,45 +4109,59 @@ import { Share } from '@capacitor/share';
         if (seenLayerIds.has(layerId)) layerId = createId();
         seenLayerIds.add(layerId);
         const savedLayerFrames = validFrames(rawLayer.frames);
-        const keyframes = Array.isArray(rawLayer.keyframes) ? rawLayer.keyframes
-          .filter((keyframe) => keyframe && Number.isFinite(Number(keyframe.frame)))
-          .map((keyframe) => ({ frame: Math.max(0, Math.min(239, Math.floor(Number(keyframe.frame)))), ...normalizedTransform(keyframe) }))
-          .sort((a, b) => a.frame - b.frame) : [];
+        const layerFrames = isBase ? baseFrames : (savedLayerFrames.length ? savedLayerFrames : [blankData]);
         const normalizedLayer = {
           id: layerId,
           type: clip.type,
           name: typeof rawLayer.name === 'string' && rawLayer.name.trim() ? rawLayer.name.trim() : `Capa ${layerIndex + 1}`,
-          current: Math.max(0, Math.min(Number(rawLayer.current) || 0, Math.max(0, (isBase ? baseFrames : savedLayerFrames).length - 1))),
+          current: Math.max(0, Math.min(Number(rawLayer.current) || 0, Math.max(0, layerFrames.length - 1))),
           visible: rawLayer.visible !== false,
           opacity: Number.isFinite(Number(rawLayer.opacity)) ? Math.max(0, Math.min(1, Number(rawLayer.opacity))) : 1,
-          keyframes,
+          keyframes: normalizedKeyframes(rawLayer.keyframes, Math.max(0, layerFrames.length - 1)),
         };
-        if (!isBase) normalizedLayer.frames = savedLayerFrames.length ? savedLayerFrames : [blankData];
+        if (isBase) normalizedLayer.frameDurations = baseDurations;
+        else {
+          normalizedLayer.frames = layerFrames;
+          normalizedLayer.frameDurations = normalizedDurations(rawLayer.frameDurations, layerFrames.length);
+        }
         sublayers.push(normalizedLayer);
       });
       const finalBaseLayer = sublayers.find((layer) => layer.id === baseSublayerId) || sublayers[0];
       const finalBaseId = finalBaseLayer.id;
-      const frameCount = Math.max(baseFrames.length, ...sublayers.map((layer) => layer.id === finalBaseId ? baseFrames.length : layer.frames?.length || 0), 1);
-      const duration = Math.max(1, Math.min(clip.type === 'animation' ? 240 : 2400,
-        Number(clip.duration) || (isEditableClip(clip) ? frameCount : clip.type === 'video' ? 24 : 1)));
-      const start = Number.isFinite(savedStart) ? Math.max(0, Math.min(2399, Math.round(savedStart)))
-        : ['animation', 'video', 'audio'].includes(clip.type) ? cursor : 0;
-      if (['animation', 'video', 'audio'].includes(clip.type)) cursor = Math.max(cursor, start + duration);
+      const frameDuration = Math.max(baseDurations.reduce((sum, value) => sum + value, 0),
+        ...sublayers.map((layer) => layer.frameDurations.reduce((sum, value) => sum + value, 0)), 1);
+      const rawDefaultDuration = isEditableClip(clip) ? frameDuration : clip.type === 'video' || isMotion ? 24 : 1;
+      const duration = Math.max(1, Math.min(2400, Math.round(Number(clip.duration) || rawDefaultDuration)));
+      const clipDuration = isEditableClip(clip) ? Math.min(2400, Math.max(frameDuration, duration)) : duration;
+      const requestedStart = Number.isFinite(savedStart) ? Math.max(0, Math.min(2399, Math.round(savedStart)))
+        : ['animation', 'motion', 'video', 'audio'].includes(clip.type) ? cursor : 0;
+      const start = Math.min(requestedStart, Math.max(0, 2400 - clipDuration));
+      if (['animation', 'motion', 'video', 'audio'].includes(clip.type)) cursor = Math.max(cursor, start + clipDuration);
+      const motionCount = validClips.slice(0, index).filter((item) => item.type === 'motion').length;
+      const defaultMotionName = `Movimiento De keyframes${motionCount ? ` ${motionCount + 1}` : ''}`;
       const normalizedClip = {
         id,
-        name: typeof clip.name === 'string' && clip.name.trim() ? clip.name : `${clipTypeName(clip.type)} ${index + 1}`,
+        name: typeof clip.name === 'string' && clip.name.trim() ? clip.name.trim()
+          : isMotion ? defaultMotionName : `${clipTypeName(clip.type)} ${index + 1}`,
         type: clip.type,
         start,
         layer: Math.max(0, Math.min(32, Number.isFinite(Number(clip.layer)) ? Number(clip.layer) : clip.type === 'background' ? 0 : index + 1)),
-        duration: clip.type === 'animation' ? Math.max(frameCount, duration) : duration,
+        duration: clipDuration,
       };
       if (isEditableClip(clip)) {
         normalizedClip.frames = baseFrames;
+        normalizedClip.frameDurations = baseDurations;
         normalizedClip.current = Math.max(0, Math.min(Number(clip.current) || Number(finalBaseLayer.current) || 0, baseFrames.length - 1));
         normalizedClip.baseSublayerId = finalBaseId;
         normalizedClip.activeSublayerId = sublayers.some((layer) => layer.id === clip.activeSublayerId) ? clip.activeSublayerId : finalBaseId;
         normalizedClip.sublayers = sublayers;
         if (clip.type === 'reference') normalizedClip.opacity = Math.max(0.05, Math.min(1, Number(clip.opacity) || 0.26));
+      }
+      if (isMotion) {
+        normalizedClip.keyframes = normalizedKeyframes(clip.keyframes, 2399);
+        normalizedClip.targets = Array.isArray(clip.targets) ? clip.targets
+          .filter((target) => target && typeof target.clipId === 'string' && typeof target.sublayerId === 'string')
+          .map((target) => ({ clipId: target.clipId, sublayerId: target.sublayerId })) : [];
       }
       if (typeof clip.mediaData === 'string') {
         const validImage = ['background', 'reference'].includes(clip.type) && clip.mediaData.startsWith('data:image/');
@@ -2930,19 +4173,24 @@ import { Share } from '@capacitor/share';
     });
     if (!normalized.some((clip) => clip.type === 'animation')) {
       const rootId = createId();
-      const frames = safeFallbackFrames.length ? [...safeFallbackFrames] : [blankData];
+      const seedFrames = safeFallbackFrames.length ? [...safeFallbackFrames] : [blankData];
       normalized.unshift({
-        id: createId(), name: 'Animación 1', type: 'animation', frames,
-        current: Math.max(0, Math.min(Number(fallbackCurrent) || 0, frames.length - 1)),
-        duration: Math.max(1, frames.length), start: 0, layer: 1, baseSublayerId: rootId, activeSublayerId: rootId,
+        id: createId(), name: 'Animación 1', type: 'animation', frames: seedFrames, frameDurations: seedFrames.map(() => 1),
+        current: Math.max(0, Math.min(Number(fallbackCurrent) || 0, seedFrames.length - 1)),
+        duration: Math.max(1, seedFrames.length), start: 0, layer: 1, baseSublayerId: rootId, activeSublayerId: rootId,
         sublayers: [{ id: rootId, name: 'Capa 1', type: 'animation', current: Number(fallbackCurrent) || 0, visible: true, opacity: 1, keyframes: [] }],
       });
     }
+    const validTargetIds = new Set(normalized.filter((clip) => clip.type === 'animation')
+      .flatMap((clip) => getClipSublayers(clip).map((layer) => `${clip.id}:${layer.id}`)));
+    normalized.filter((clip) => clip.type === 'motion').forEach((clip) => {
+      clip.targets = clip.targets.filter((target) => validTargetIds.has(`${target.clipId}:${target.sublayerId}`));
+    });
     return normalized;
   }
   function normalizeProjectRecord(project) {
     const id = typeof project.id === 'string' ? project.id : createId();
-    const savedFrames = Array.isArray(project.frames) ? project.frames : [];
+    const savedFrames = Array.isArray(project.frames) ? project.frames.slice(0, 2400) : [];
     const clips = normalizeClipData(project.clips, savedFrames, Number(project.current) || 0);
     const activeClipId = clips.some((clip) => clip.id === project.activeClipId)
       ? project.activeClipId : clips.find((clip) => clip.type === 'animation')?.id || clips[0].id;
@@ -2954,7 +4202,7 @@ import { Share } from '@capacitor/share';
       current: Number(project.current) || 0,
       fillTolerance: Number.isFinite(Number(project.fillTolerance)) ? Math.max(0, Math.min(100, Number(project.fillTolerance))) : 18,
       brush: { ...defaultBrushSettings(), ...(project.brush || {}) },
-      keyframesEnabled: project.keyframesEnabled === true,
+      stretchFrameEnabled: project.stretchFrameEnabled === true,
       frames: savedFrames,
       clips,
       activeClipId,
@@ -2990,8 +4238,8 @@ import { Share } from '@capacitor/share';
     projectName = record.name;
     fps = Number(record.fps) || 12;
     fillTolerance = Number.isFinite(Number(record.fillTolerance)) ? Math.max(0, Math.min(100, Number(record.fillTolerance))) : 18;
-    keyframesEnabled = record.keyframesEnabled === true;
-    $('#keyframesSettingToggle').checked = keyframesEnabled;
+    stretchFrameEnabled = record.stretchFrameEnabled === true;
+    $('#stretchFrameSettingToggle').checked = stretchFrameEnabled;
     applyProjectBrush(record.brush);
     try {
       const savedRecents = JSON.parse(localStorage.getItem('lig-color-recents') || '[]');
@@ -3013,7 +4261,9 @@ import { Share } from '@capacitor/share';
       if (!frames.length) frames = [blankFrame()];
       current = Math.max(0, Math.min(Number(layer.current ?? startupClip.current) || 0, frames.length - 1));
     }
-    globalPlaybackFrame = (Number(startupClip?.start) || 0) + (startupClip?.type === 'animation' ? current : 0);
+    const startupLayer = isEditableClip(startupClip) ? activeSublayer(startupClip) : null;
+    globalPlaybackFrame = (Number(startupClip?.start) || 0) + (startupClip?.type === 'animation' && startupLayer
+      ? sublayerFrameStartTime(startupClip, startupLayer, current) : 0);
     keyframeDraft = null;
     keyframeDraftKey = '';
     $('#projectName').textContent = projectName;

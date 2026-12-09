@@ -32,11 +32,18 @@ cd android
 
 El APK quedará en `android/app/build/outputs/apk/debug/app-debug.apk`.
 
+## Funciones de la alpha 7
+
+- Exportación de la composición como PNG o MP4. El MP4 renderiza la línea de tiempo completa en H.264 y agrega audio MP3 como AAC cuando el navegador admite esos códecs; en Android se abre la hoja del sistema para compartir o guardar. Los clips de referencia y los marcadores beta de video no se incluyen en el render.
+- Herramientas de forma con línea, rectángulo y óvalo; la herramienta **Mover frame** permite arrastrar, escalar y rotar el dibujo con controles en el lienzo (atajo **M**).
+- Clips **Movimiento De keyframes** que agrupan subcapas de animación seleccionadas y animan posición, escala y rotación con interpolación; el grupo se puede mover y recortar desde la composición.
+- **Estirar Frame (Beta)**, desactivado por defecto y activable en Opciones del proyecto: asigna de 1 a 120 fotogramas de exposición a cada dibujo, también en selección múltiple (Shift + clic o pulsación prolongada en móvil). Las duraciones se guardan por subcapa y se limitan a 2400 fotogramas.
+
 ## Funciones de la alpha 6
 
 - Los clips de animación y Referencia admiten subcapas de dibujo independientes: cada subcapa conserva sus fotogramas, opacidad, visibilidad y orden; puedes añadir, seleccionar, reordenar, renombrar y eliminar capas sin crear clips separados.
 - Las referencias se pueden crear vacías para dibujar una guía o importar desde una imagen. Siguen mostrándose translúcidas y se excluyen de la exportación PNG.
-- Keyframes es una función beta opcional por proyecto. Al activarla en Opciones, permite animar la posición, escala y rotación de cada subcapa con interpolación entre claves; permanece desactivada por defecto.
+- Cada subcapa conserva keyframes de posición, escala y rotación con interpolación entre claves. La alpha 7 amplía la animación con clips de movimiento independientes que pueden agrupar varias subcapas.
 
 ## Funciones de la alpha 5
 
