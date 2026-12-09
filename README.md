@@ -32,6 +32,13 @@ cd android
 
 El APK quedará en `android/app/build/outputs/apk/debug/app-debug.apk`.
 
+## Funciones de la alpha 5
+
+- La línea de tiempo ahora tiene un editor de composición con clips movibles, capas y superposición; al elegir una animación se abre su editor de fotogramas.
+- Añade capas de Fondo con imágenes, Referencia translúcida de guía (excluida de los PNG exportados) y pistas de audio MP3 sincronizadas durante la reproducción.
+- Reproducir desde la composición mezcla todos los clips animados y las pistas de audio; reproducir dentro de una animación muestra solo ese clip.
+- La tolerancia de la cubeta se aplica a diferencias RGB y alfa del área contigua; al ampliar un clip se mantiene su último fotograma sin duplicar mapas de bits en memoria.
+
 ## Funciones de la alpha 4
 
 - Herramienta de relleno por áreas conectadas que toma el color activo; mantenla presionada para ajustar la tolerancia.

@@ -8,16 +8,20 @@ import { Share } from '@capacitor/share';
   const STORAGE_KEY = 'lig-projects-v1';
   const LEGACY_KEY = 'lig-project';
   const $ = (selector) => document.querySelector(selector);
+  const backgroundCanvas = $('#backgroundCanvas');
+  const referenceCanvas = $('#referenceCanvas');
   const art = $('#artCanvas');
   const onion = $('#onionCanvas');
   const preview = $('#previewCanvas');
   const framesRow = $('#framesRow');
   const ruler = $('#frameRuler');
   const playhead = $('#playhead');
-  [art, onion, preview].forEach((canvas) => {
+  [backgroundCanvas, referenceCanvas, art, onion, preview].forEach((canvas) => {
     canvas.width = W;
     canvas.height = H;
   });
+  const bgctx = backgroundCanvas.getContext('2d');
+  const refctx = referenceCanvas.getContext('2d');
   const ctx = art.getContext('2d');
   const octx = onion.getContext('2d');
   const pctx = preview.getContext('2d');
@@ -28,6 +32,15 @@ import { Share } from '@capacitor/share';
   let frames = [];
   let clips = [];
   let activeClipId = '';
+  let timelineMode = 'clips';
+  let globalPlaybackFrame = 0;
+  let framePlaybackCursor = 0;
+  let clipMoveState = null;
+  let lastClipDragId = '';
+  let pendingAssetClipId = '';
+  let pendingAssetType = '';
+  const mediaImageCache = new Map();
+  const audioElements = new Map();
   let current = 0;
   let fps = 12;
   let fillTolerance = 18;
@@ -206,8 +219,33 @@ import { Share } from '@capacitor/share';
   function activeClip() {
     return clips.find((clip) => clip.id === activeClipId);
   }
-  function isVideoClipActive() {
-    return activeClip()?.type === 'video';
+  function mediaImage(data) {
+    if (!data) return null;
+    if (mediaImageCache.has(data)) return mediaImageCache.get(data);
+    const image = new Image();
+    mediaImageCache.set(data, image);
+    image.onload = () => {
+      drawStaticMedia(!(timelineMode === 'clips' && isPlaying));
+      if (timelineMode === 'clips') renderComposition(globalPlaybackFrame);
+    };
+    image.src = data;
+    return image;
+  }
+  function drawStaticMedia(includeReference = true) {
+    bgctx.clearRect(0, 0, W, H);
+    refctx.clearRect(0, 0, W, H);
+    [...clips].sort((a, b) => (a.layer || 0) - (b.layer || 0)).forEach((clip) => {
+      if (!clip.mediaData || !['background', 'reference'].includes(clip.type)) return;
+      const image = mediaImage(clip.mediaData);
+      if (!image?.complete || !image.naturalWidth) return;
+      if (clip.type === 'background') bgctx.drawImage(image, 0, 0, W, H);
+      else if (includeReference) {
+        refctx.save();
+        refctx.globalAlpha = Number.isFinite(Number(clip.opacity)) ? Number(clip.opacity) : 0.26;
+        refctx.drawImage(image, 0, 0, W, H);
+        refctx.restore();
+      }
+    });
   }
   function makeAnimationClip(name = `Animación ${clips.filter((clip) => clip.type === 'animation').length + 1}`, source = frames) {
     const clipFrames = source.length ? source.map((frame) => {
@@ -215,24 +253,27 @@ import { Share } from '@capacitor/share';
       copy.getContext('2d').drawImage(frame, 0, 0);
       return frameData(copy);
     }) : [frameData(blankFrame())];
-    return { id: createId(), name, type: 'animation', frames: clipFrames, current: 0, duration: clipFrames.length };
+    return { id: createId(), name, type: 'animation', frames: clipFrames, current: 0, duration: clipFrames.length, start: 0, layer: 1 };
   }
   function saveActiveClipFrames() {
     const clip = activeClip();
     if (!clip || clip.type !== 'animation' || !frames.length) return;
     clip.frames = frames.map(frameData);
     clip.current = current;
-    clip.duration = frames.length;
+    clip.duration = Math.max(Number(clip.duration) || 0, frames.length);
+  }
+  function clipTypeName(type) {
+    return ({ animation: 'ANIMACIÓN', video: 'VIDEO · BETA', background: 'FONDO', reference: 'REFERENCIA', audio: 'AUDIO · MP3' })[type] || 'CAPA';
   }
   function syncClipHeader() {
     const clip = activeClip();
     if (!clip) return;
     $('#activeClipTitle').textContent = clip.name;
-    $('#activeClipType').textContent = clip.type === 'video' ? 'CLIP DE VIDEO · BETA' : 'CLIP DE ANIMACIÓN';
-    $('#videoBetaOverlay').hidden = clip.type !== 'video';
-    $('#artCanvas').style.visibility = clip.type === 'video' ? 'hidden' : '';
-    $('#onionCanvas').style.visibility = clip.type === 'video' ? 'hidden' : '';
-    $('#previewCanvas').style.visibility = clip.type === 'video' ? 'hidden' : '';
+    $('#activeClipType').textContent = `CLIP DE ${clipTypeName(clip.type)}`;
+    $('#videoBetaOverlay').hidden = true;
+    $('#artCanvas').style.visibility = '';
+    $('#onionCanvas').style.visibility = '';
+    $('#previewCanvas').style.visibility = '';
   }
   function openDatabase() {
     if (!('indexedDB' in window)) return Promise.resolve(null);
@@ -298,7 +339,7 @@ import { Share } from '@capacitor/share';
     if (selected?.type === 'animation' && frames.length) {
       selected.frames = frames.map(frameData);
       selected.current = current;
-      selected.duration = frames.length;
+      selected.duration = Math.max(Number(selected.duration) || 0, frames.length);
     }
     const lastAnimation = selected?.type === 'animation' ? selected : clips.find((clip) => clip.type === 'animation');
     project.name = projectName;
@@ -307,7 +348,7 @@ import { Share } from '@capacitor/share';
     project.frames = lastAnimation?.frames || (frames.length ? frames.map(frameData) : []);
     project.clips = clips.map((clip) => clip.type === 'animation'
       ? { ...clip, frames: [...(clip.frames || [])] }
-      : { id: clip.id, name: clip.name, type: 'video', duration: clip.duration || 24 });
+      : { ...clip });
     project.activeClipId = activeClipId;
     project.fillTolerance = fillTolerance;
     project.brush = { size, opacity, smoothing, tip: brushTip, color };
@@ -334,6 +375,7 @@ import { Share } from '@capacitor/share';
   }
 
   function drawMain() {
+    drawStaticMedia();
     ctx.clearRect(0, 0, W, H);
     if (frames[current]) ctx.drawImage(frames[current], 0, 0);
     drawOnion();
@@ -377,27 +419,74 @@ import { Share } from '@capacitor/share';
     redoStack = [];
   }
 
+  function timelineLength() {
+    const relevant = clips.filter((clip) => ['animation', 'video', 'audio'].includes(clip.type));
+    const endFrame = Math.max(1, ...relevant.map((clip) => (Number(clip.start) || 0) + Math.max(1, Number(clip.duration) || clip.frames?.length || 1)));
+    return Math.min(2400, endFrame);
+  }
+
+  function setTimelineMode(mode) {
+    if (timelineMode !== mode && isPlaying) stopPlayback();
+    timelineMode = mode === 'frames' ? 'frames' : 'clips';
+    $('#clipsTrack').hidden = timelineMode !== 'clips';
+    $('#framesRow').hidden = timelineMode === 'clips';
+    $('#clipViewBackBtn').hidden = timelineMode !== 'frames';
+    ['addFrameBtn', 'duplicateFrameBtn', 'deleteFrameBtn', 'onionToggle'].forEach((id) => {
+      $(`#${id}`).hidden = timelineMode !== 'frames';
+    });
+    $('#timeline').classList.toggle('frame-editor-mode', timelineMode === 'frames');
+    $('#timeline').classList.toggle('clip-editor-mode', timelineMode === 'clips');
+    if (timelineMode === 'clips') {
+      $('#frameStatus').textContent = `Composición · ${clips.length} clips`;
+      drawStaticMedia();
+      if (!isPlaying) renderComposition(globalPlaybackFrame);
+    } else {
+      $('#frameStatus').textContent = `Fotograma ${current + 1} de ${frames.length}`;
+      drawMain();
+    }
+    renderClips();
+  }
+
+  function renderClipRuler(length = timelineLength()) {
+    ruler.replaceChildren();
+    for (let frame = 0; frame < length; frame++) {
+      const tick = document.createElement('div');
+      tick.className = 'ruler-tick';
+      tick.textContent = String(frame + 1).padStart(2, '0');
+      ruler.appendChild(tick);
+    }
+    ruler.style.width = `${Math.max($('#framesViewport').clientWidth, length * 59)}px`;
+  }
+
   function renderClips() {
     const list = $('#clipsList');
     const track = $('#clipsTrack');
     if (!list || !track) return;
     list.replaceChildren();
     track.replaceChildren();
-    let offset = 0;
-    clips.forEach((clip, index) => {
-      const duration = Math.max(1, Number(clip.duration) || (clip.type === 'animation' ? clip.frames?.length : 24) || 1);
+    const maxLayer = Math.max(0, ...clips.map((clip) => Number(clip.layer) || 0));
+    for (let layer = 0; layer <= maxLayer; layer++) {
+      const lane = document.createElement('div');
+      lane.className = `clip-lane${layer === 0 ? ' base-lane' : ''}`;
+      lane.dataset.layer = String(layer);
+      lane.style.top = `${layer * 36}px`;
+      track.appendChild(lane);
+    }
+    clips.forEach((clip) => {
+      const duration = Math.max(1, Number(clip.duration) || clip.frames?.length || 1);
+      const layer = Math.max(0, Number(clip.layer) || 0);
       const card = document.createElement('div');
-      card.className = `clip-layer-card${clip.id === activeClipId ? ' selected' : ''}${clip.type === 'video' ? ' video' : ''}`;
+      card.className = `clip-layer-card${clip.id === activeClipId ? ' selected' : ''}${clip.type !== 'animation' ? ` ${clip.type}` : ''}`;
       card.dataset.clipId = clip.id;
       const icon = document.createElement('span');
       icon.className = 'clip-layer-icon';
-      icon.textContent = clip.type === 'video' ? '▶' : '▤';
+      icon.textContent = ({ animation: '▤', video: '▶', background: '▧', reference: '◌', audio: '♫' })[clip.type] || '▤';
       const copy = document.createElement('span');
       copy.className = 'clip-layer-copy';
       const title = document.createElement('strong');
       title.textContent = clip.name;
       const meta = document.createElement('span');
-      meta.textContent = `${clip.type === 'video' ? 'VIDEO · BETA' : 'ANIMACIÓN'} · ${duration} fotogramas`;
+      meta.textContent = `${clipTypeName(clip.type)} · ${duration} fotogramas · Capa ${layer + 1}`;
       copy.append(title, meta);
       const actions = document.createElement('span');
       actions.className = 'clip-layer-actions';
@@ -414,23 +503,34 @@ import { Share } from '@capacitor/share';
       remove.title = 'Eliminar clip';
       remove.setAttribute('aria-label', `Eliminar ${clip.name}`);
       remove.textContent = '×';
+      if (['background', 'reference', 'audio'].includes(clip.type)) {
+        const changeAsset = document.createElement('button');
+        changeAsset.type = 'button';
+        changeAsset.dataset.action = 'asset';
+        changeAsset.title = 'Cambiar archivo';
+        changeAsset.setAttribute('aria-label', `Cambiar archivo de ${clip.name}`);
+        changeAsset.textContent = '↑';
+        actions.appendChild(changeAsset);
+      }
       actions.append(select, remove);
       card.append(icon, copy, actions);
       list.appendChild(card);
 
       const block = document.createElement('button');
       block.type = 'button';
-      block.className = `timeline-clip-block${clip.type === 'video' ? ' video' : ''}${clip.id === activeClipId ? ' selected' : ''}`;
+      block.className = `timeline-clip-block ${clip.type}${clip.id === activeClipId ? ' selected' : ''}`;
       block.dataset.clipId = clip.id;
-      block.style.left = `${offset}px`;
-      block.style.width = `${Math.max(45, duration * 59 - 4)}px`;
-      block.title = `${clip.name} · ${duration} fotogramas`;
+      block.dataset.layer = String(layer);
+      block.style.left = `${Math.max(0, Number(clip.start) || 0) * 59}px`;
+      block.style.top = `${layer * 36 + 4}px`;
+      block.style.width = `${Math.max(49, duration * 59 - 4)}px`;
+      block.title = `${clip.name} · ${duration} fotogramas · arrastra para mover o superponer`;
       const blockName = document.createElement('strong');
-      blockName.textContent = clip.type === 'video' ? `▶ ${clip.name}` : `▤ ${clip.name}`;
+      blockName.textContent = `${icon.textContent} ${clip.name}`;
       const blockDuration = document.createElement('small');
       blockDuration.textContent = `${duration}f`;
       block.append(blockName, blockDuration);
-      if (clip.type === 'animation') {
+      if (!['background', 'reference'].includes(clip.type)) {
         const resize = document.createElement('span');
         resize.className = 'clip-resize';
         resize.dataset.resizeClip = clip.id;
@@ -438,56 +538,107 @@ import { Share } from '@capacitor/share';
         block.appendChild(resize);
       }
       track.appendChild(block);
-      offset += duration * 59;
     });
-    track.style.width = `${Math.max($('#framesViewport').clientWidth, offset + 4)}px`;
+    const length = timelineLength();
+    const width = Math.max($('#framesViewport').clientWidth, length * 59 + 59);
+    track.style.width = `${width}px`;
+    track.style.height = `${Math.max(1, maxLayer + 1) * 36}px`;
+    track.dataset.length = String(length);
     $('#clipsCountLabel').textContent = `${clips.length} ${clips.length === 1 ? 'clip' : 'clips'}`;
+    if (timelineMode === 'clips') renderClipRuler(length);
+    const cursor = timelineMode === 'clips' ? globalPlaybackFrame : (isPlaying ? framePlaybackCursor : current);
+    playhead.style.left = `${cursor * 59 + 28}px`;
     syncClipHeader();
   }
 
   async function selectClip(id) {
     const target = clips.find((clip) => clip.id === id);
-    if (!target || id === activeClipId) return;
-    saveActiveClipFrames();
+    if (!target) return;
+    if (isPlaying) stopPlayback();
+    if (activeClipId !== id) saveActiveClipFrames();
     activeClipId = id;
+    globalPlaybackFrame = Math.max(0, Number(target.start) || 0);
     if (target.type === 'animation') {
       const restored = await Promise.all((target.frames || []).map(restoreData));
       frames = restored.length ? restored : [blankFrame()];
       current = Math.max(0, Math.min(Number(target.current) || 0, frames.length - 1));
+      framePlaybackCursor = current;
+      globalPlaybackFrame = (Number(target.start) || 0) + current;
+      setTimelineMode('frames');
       drawMain();
       syncFrameData();
     } else {
-      pctx.clearRect(0, 0, W, H);
-      syncClipHeader();
+      setTimelineMode('clips');
+      drawStaticMedia();
+      renderComposition(globalPlaybackFrame);
     }
     renderClips();
+    $('#clipsModal').hidden = true;
     persist();
   }
 
   function addAnimationClip() {
+    if (isPlaying) stopPlayback();
     saveActiveClipFrames();
     const clip = makeAnimationClip(undefined, [blankFrame()]);
+    clip.start = globalPlaybackFrame;
+    clip.layer = Math.max(1, ...clips.map((item) => (Number(item.layer) || 0) + 1));
     clips.push(clip);
     activeClipId = clip.id;
     frames = [blankFrame()];
     current = 0;
-    drawMain();
+    setTimelineMode('frames');
     syncFrameData();
     renderClips();
     $('#clipTypeMenu').hidden = true;
+    $('#clipsModal').hidden = true;
     persist();
     notify('Nuevo clip de animación');
   }
   function addVideoClip() {
+    if (isPlaying) stopPlayback();
     saveActiveClipFrames();
     const number = clips.filter((clip) => clip.type === 'video').length + 1;
-    const clip = { id: createId(), name: `Video ${number}`, type: 'video', duration: 24 };
+    const clip = { id: createId(), name: `Video ${number}`, type: 'video', start: globalPlaybackFrame, layer: clips.length, duration: 24 };
     clips.push(clip);
     activeClipId = clip.id;
     $('#clipTypeMenu').hidden = true;
+    $('#clipsModal').hidden = true;
+    setTimelineMode('clips');
     renderClips();
     persist();
     notify('Marcador beta de video añadido');
+  }
+  function addAssetClip(type) {
+    if (isPlaying) stopPlayback();
+    saveActiveClipFrames();
+    const counts = clips.filter((clip) => clip.type === type).length + 1;
+    const isBackground = type === 'background';
+    const clip = {
+      id: createId(),
+      name: ({ background: 'Fondo', reference: 'Referencia', audio: 'Audio' })[type] + ` ${counts}`,
+      type,
+      start: isBackground ? 0 : globalPlaybackFrame,
+      layer: isBackground ? 0 : Math.max(1, ...clips.map((item) => (Number(item.layer) || 0) + 1)),
+      duration: type === 'audio' ? 1 : Math.max(1, timelineLength()),
+      opacity: type === 'reference' ? 0.26 : 1,
+      mediaData: '',
+    };
+    clips.push(clip);
+    activeClipId = clip.id;
+    setTimelineMode('clips');
+    renderClips();
+    $('#clipTypeMenu').hidden = true;
+    $('#clipsModal').hidden = true;
+    chooseClipAsset(clip);
+    persist();
+  }
+  function chooseClipAsset(clip) {
+    pendingAssetClipId = clip.id;
+    pendingAssetType = clip.type;
+    const input = $('#clipAssetInput');
+    input.accept = clip.type === 'audio' ? 'audio/mpeg,.mp3,audio/*' : 'image/*';
+    input.click();
   }
   function openClips() {
     renderClips();
@@ -498,42 +649,45 @@ import { Share } from '@capacitor/share';
     openClips();
     $('#clipTypeMenu').hidden = false;
   }
+
   async function removeClip(id) {
     if (clips.length <= 1) return notify('Debe quedar al menos un clip');
     const removed = clips.find((clip) => clip.id === id);
     if (!removed) return;
     clips = clips.filter((clip) => clip.id !== id);
+    audioElements.get(id)?.pause();
+    audioElements.delete(id);
     if (activeClipId === id) {
       activeClipId = '';
       const next = clips.find((clip) => clip.type === 'animation') || clips[0];
       await selectClip(next.id);
     } else {
       renderClips();
+      if (timelineMode === 'clips') renderComposition(globalPlaybackFrame);
+      else drawMain();
     }
     persist();
     notify(`Se eliminó ${removed.name}`);
   }
   function applyClipDuration(clip, duration) {
-    const oldLength = clip.frames?.length || 1;
-    const nextLength = Math.max(1, Math.min(240, Math.round(duration)));
-    const lastFrameData = clip.frames?.[oldLength - 1] || frameData(blankFrame());
-    if (nextLength < oldLength) clip.frames.length = nextLength;
-    else while (clip.frames.length < nextLength) clip.frames.push(lastFrameData);
-    clip.duration = nextLength;
-    clip.current = Math.min(Number(clip.current) || 0, nextLength - 1);
-    if (clip.id === activeClipId) {
-      if (nextLength < frames.length) frames.length = nextLength;
-      else while (frames.length < nextLength) {
-        const copy = makeCanvas();
-        copy.getContext('2d').drawImage(frames[frames.length - 1], 0, 0);
-        frames.push(copy);
+    const maximum = clip.type === 'animation' ? 240 : 2400;
+    const nextLength = Math.max(1, Math.min(maximum, Math.round(duration)));
+    if (clip.type === 'animation') {
+      if (nextLength < frames.length && clip.id === activeClipId) {
+        frames.length = nextLength;
+        clip.frames = frames.map(frameData);
+        current = Math.min(current, frames.length - 1);
+        drawMain();
+        syncFrameData();
+      } else if (nextLength < (clip.frames?.length || 1)) {
+        clip.frames.length = nextLength;
       }
-      current = Math.min(current, frames.length - 1);
-      drawMain();
-      syncFrameData();
+      clip.duration = nextLength;
     } else {
-      renderClips();
+      clip.duration = nextLength;
     }
+    renderClips();
+    if (timelineMode === 'clips') renderComposition(globalPlaybackFrame);
     persist();
   }
 
@@ -562,9 +716,13 @@ import { Share } from '@capacitor/share';
       cell.addEventListener('click', () => selectFrame(index));
       framesRow.appendChild(cell);
     });
-    $('#frameStatus').textContent = `Fotograma ${current + 1} de ${frames.length}`;
+    $('#frameStatus').textContent = timelineMode === 'clips'
+      ? `Composición · ${clips.length} clips`
+      : `Fotograma ${current + 1} de ${frames.length}`;
+    ruler.style.width = `${Math.max($('#framesViewport').clientWidth, frames.length * 59)}px`;
     $('#frameCountMetric').textContent = String(frames.length).padStart(2, '0');
-    $('#durationLabel').textContent = `${(frames.length / fps).toFixed(1).replace('.', ',')} s`;
+    const clipDurationFrames = timelineMode === 'frames' ? Math.max(frames.length, Number(activeClip()?.duration) || 0) : timelineLength();
+    $('#durationLabel').textContent = `${(clipDurationFrames / fps).toFixed(1).replace('.', ',')} s`;
     playhead.style.left = `${current * 59 + 28}px`;
     $('#playBtn').classList.toggle('playing', isPlaying);
     $('#playBtn').innerHTML = isPlaying
@@ -572,7 +730,7 @@ import { Share } from '@capacitor/share';
       : '<svg viewBox="0 0 24 24"><path d="m8 5 12 7-12 7z"/></svg><span>Reproducir</span>';
     const clip = activeClip();
     if (clip?.type === 'animation') {
-      clip.duration = frames.length;
+      clip.duration = Math.max(Number(clip.duration) || 0, frames.length);
       clip.current = current;
       clip.frames = frames.map(frameData);
       renderClips();
@@ -581,6 +739,8 @@ import { Share } from '@capacitor/share';
 
   function selectFrame(index) {
     current = Math.max(0, Math.min(frames.length - 1, index));
+    framePlaybackCursor = current;
+    if (activeClip()?.type === 'animation') globalPlaybackFrame = (Number(activeClip().start) || 0) + current;
     drawMain();
     syncFrameData();
     persist();
@@ -875,14 +1035,17 @@ import { Share } from '@capacitor/share';
     const threshold = fillTolerance * 2.55;
     const thresholdSquared = threshold * threshold * 3;
     const visited = new Uint8Array(W * H);
+    const targetAlpha = target[3] / 255;
+    const targetPremultiplied = [target[0] * targetAlpha, target[1] * targetAlpha, target[2] * targetAlpha];
     const matches = (pixelIndex) => {
       if (visited[pixelIndex]) return false;
       const i = pixelIndex * 4;
-      if (Math.abs(pixels[i + 3] - target[3]) > threshold) return false;
-      if (target[3] < 8) return pixels[i + 3] < 8;
-      const dr = pixels[i] - target[0];
-      const dg = pixels[i + 1] - target[1];
-      const db = pixels[i + 2] - target[2];
+      const alpha = pixels[i + 3];
+      if (Math.abs(alpha - target[3]) > threshold) return false;
+      const pixelAlpha = alpha / 255;
+      const dr = pixels[i] * pixelAlpha - targetPremultiplied[0];
+      const dg = pixels[i + 1] * pixelAlpha - targetPremultiplied[1];
+      const db = pixels[i + 2] * pixelAlpha - targetPremultiplied[2];
       return dr * dr + dg * dg + db * db <= thresholdSquared;
     };
     const stack = [[x, y]];
@@ -991,9 +1154,10 @@ import { Share } from '@capacitor/share';
     }
   }
   $('#stageWrap').addEventListener('pointerdown', (event) => {
-    if (isPlaying || isVideoClipActive() || event.target.closest('button,input,canvas:not(#artCanvas)')) return;
+    if (isPlaying || event.target.closest('button,input,canvas:not(#artCanvas)')) return;
     const location = point(event);
     const insideCanvas = location.x >= 0 && location.y >= 0 && location.x < W && location.y < H;
+    if (timelineMode === 'clips' && insideCanvas && !navigationMode) return;
     const startedOnSurroundingSpace = !insideCanvas || event.target === $('#stageWrap');
     const shouldPan = navigationMode || startedOnSurroundingSpace;
     $('#stageWrap').setPointerCapture(event.pointerId);
@@ -1340,48 +1504,157 @@ import { Share } from '@capacitor/share';
   });
   $('#addAnimationClipBtn').addEventListener('click', addAnimationClip);
   $('#addVideoClipBtn').addEventListener('click', addVideoClip);
+  $('#addBackgroundClipBtn').addEventListener('click', () => addAssetClip('background'));
+  $('#addReferenceClipBtn').addEventListener('click', () => addAssetClip('reference'));
+  $('#addAudioClipBtn').addEventListener('click', () => addAssetClip('audio'));
+  $('#clipAssetInput').addEventListener('change', (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    const clip = clips.find((item) => item.id === pendingAssetClipId);
+    const type = pendingAssetType;
+    pendingAssetClipId = '';
+    pendingAssetType = '';
+    if (!file || !clip || !type) return;
+    if (type === 'audio' && file.type !== 'audio/mpeg' && !/\.mp3$/i.test(file.name)) {
+      notify('Selecciona un archivo de audio MP3');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      clip.mediaData = String(reader.result || '');
+      if (type === 'audio' && clip.mediaData.startsWith('data:application/octet-stream')) {
+        clip.mediaData = clip.mediaData.replace('data:application/octet-stream', 'data:audio/mpeg');
+      }
+      if (type === 'audio') {
+        const probe = new Audio();
+        probe.preload = 'metadata';
+        probe.onloadedmetadata = () => {
+          clip.sourceDuration = Number.isFinite(probe.duration) ? probe.duration : 0;
+          clip.duration = Math.max(1, Math.min(2400, Math.ceil((clip.sourceDuration || 1) * fps)));
+          renderClips();
+          persist();
+        };
+        probe.src = clip.mediaData;
+        audioElements.get(clip.id)?.pause();
+        audioElements.set(clip.id, new Audio(clip.mediaData));
+      } else {
+        mediaImageCache.delete(clip.mediaData);
+        drawStaticMedia();
+      }
+      renderClips();
+      persist();
+      notify(`${clip.name}: archivo agregado`);
+    };
+    reader.onerror = () => notify('No se pudo leer ese archivo');
+    reader.readAsDataURL(file);
+  });
   $('#clipsList').addEventListener('click', (event) => {
     const card = event.target.closest('.clip-layer-card');
     if (!card) return;
     const action = event.target.closest('[data-action]')?.dataset.action;
+    const clip = clips.find((item) => item.id === card.dataset.clipId);
     if (action === 'delete') removeClip(card.dataset.clipId);
+    else if (action === 'asset' && clip) chooseClipAsset(clip);
     else selectClip(card.dataset.clipId);
   });
   $('#clipsTrack').addEventListener('click', (event) => {
-    if (event.target.closest('.clip-resize')) return;
     const block = event.target.closest('.timeline-clip-block');
-    if (block) selectClip(block.dataset.clipId);
+    if (block) {
+      if (lastClipDragId === block.dataset.clipId) {
+        lastClipDragId = '';
+        return;
+      }
+      if (!event.target.closest('.clip-resize')) selectClip(block.dataset.clipId);
+      return;
+    }
+    const viewport = $('#framesViewport');
+    const rect = viewport.getBoundingClientRect();
+    globalPlaybackFrame = Math.max(0, Math.floor((event.clientX - rect.left + viewport.scrollLeft) / 59));
+    renderComposition(globalPlaybackFrame);
+    renderClips();
   });
   $('#clipsTrack').addEventListener('pointerdown', (event) => {
     const handle = event.target.closest('[data-resize-clip]');
-    if (!handle) return;
-    const clip = clips.find((item) => item.id === handle.dataset.resizeClip);
+    if (handle) {
+      const clip = clips.find((item) => item.id === handle.dataset.resizeClip);
+      if (!clip) return;
+      event.preventDefault();
+      event.stopPropagation();
+      clipResizeState = { id: clip.id, startX: event.clientX, duration: clip.duration || clip.frames?.length || 1 };
+      document.body.classList.add('clips-track-resize-active');
+      handle.setPointerCapture?.(event.pointerId);
+      return;
+    }
+    const block = event.target.closest('.timeline-clip-block');
+    const clip = block && clips.find((item) => item.id === block.dataset.clipId);
     if (!clip) return;
-    event.preventDefault();
-    event.stopPropagation();
-    clipResizeState = { id: clip.id, startX: event.clientX, duration: clip.duration || clip.frames.length };
-    document.body.classList.add('clips-track-resize-active');
-    handle.setPointerCapture?.(event.pointerId);
+    clipMoveState = { id: clip.id, startX: event.clientX, startY: event.clientY, startFrame: Number(clip.start) || 0, startLayer: Number(clip.layer) || 0, moved: false };
+    document.body.classList.add('clips-track-move-active');
+    block.setPointerCapture?.(event.pointerId);
   });
   window.addEventListener('pointermove', (event) => {
-    if (!clipResizeState) return;
-    const clip = clips.find((item) => item.id === clipResizeState.id);
-    if (!clip) return;
-    const duration = Math.max(1, Math.min(240, Math.round(clipResizeState.duration + (event.clientX - clipResizeState.startX) / 59)));
-    const block = $('#clipsTrack').querySelector(`[data-clip-id="${CSS.escape(clip.id)}"]`);
-    if (block) {
-      block.style.width = `${Math.max(45, duration * 59 - 4)}px`;
-      const label = block.querySelector('small');
-      if (label) label.textContent = `${duration}f`;
+    if (clipResizeState) {
+      const clip = clips.find((item) => item.id === clipResizeState.id);
+      if (!clip) return;
+      const duration = Math.max(1, Math.min(clip?.type === 'animation' ? 240 : 2400, Math.round(clipResizeState.duration + (event.clientX - clipResizeState.startX) / 59)));
+      const block = $('#clipsTrack').querySelector(`[data-clip-id="${CSS.escape(clip.id)}"]`);
+      if (block) {
+        block.style.width = `${Math.max(49, duration * 59 - 4)}px`;
+        const label = block.querySelector('small');
+        if (label) label.textContent = `${duration}f`;
+      }
+    }
+    if (clipMoveState) {
+      const clip = clips.find((item) => item.id === clipMoveState.id);
+      const block = $('#clipsTrack').querySelector(`[data-clip-id="${CSS.escape(clipMoveState.id)}"]`);
+      if (!clip || !block) return;
+      const deltaX = event.clientX - clipMoveState.startX;
+      const deltaY = event.clientY - clipMoveState.startY;
+      if (Math.hypot(deltaX, deltaY) > 5) clipMoveState.moved = true;
+      if (!clipMoveState.moved) return;
+      clip.start = Math.max(0, Math.min(2399, clipMoveState.startFrame + Math.round(deltaX / 59)));
+      if (clip.type !== 'background') {
+        const trackRect = $('#clipsTrack').getBoundingClientRect();
+        clip.layer = Math.max(0, Math.min(32, Math.floor((event.clientY - trackRect.top) / 36)));
+      }
+      block.style.left = `${clip.start * 59}px`;
+      block.style.top = `${clip.layer * 36 + 4}px`;
+      $('#clipsTrack').style.height = `${Math.max(1, ...clips.map((item) => (Number(item.layer) || 0) + 1)) * 36}px`;
     }
   });
   window.addEventListener('pointerup', (event) => {
-    if (!clipResizeState) return;
-    const clip = clips.find((item) => item.id === clipResizeState.id);
-    const duration = Math.max(1, Math.min(240, Math.round(clipResizeState.duration + (event.clientX - clipResizeState.startX) / 59)));
+    if (clipResizeState) {
+      const clip = clips.find((item) => item.id === clipResizeState.id);
+      const duration = Math.max(1, Math.min(clip?.type === 'animation' ? 240 : 2400, Math.round(clipResizeState.duration + (event.clientX - clipResizeState.startX) / 59)));
+      clipResizeState = null;
+      document.body.classList.remove('clips-track-resize-active');
+      if (clip) applyClipDuration(clip, duration);
+    }
+    if (clipMoveState) {
+      const state = clipMoveState;
+      clipMoveState = null;
+      document.body.classList.remove('clips-track-move-active');
+      if (state.moved) {
+        lastClipDragId = state.id;
+        setTimeout(() => { if (lastClipDragId === state.id) lastClipDragId = ''; }, 300);
+        renderClips();
+        renderComposition(globalPlaybackFrame);
+        persist();
+      }
+    }
+  });
+  window.addEventListener('pointercancel', () => {
+    if (!clipResizeState && !clipMoveState) return;
     clipResizeState = null;
-    document.body.classList.remove('clips-track-resize-active');
-    if (clip) applyClipDuration(clip, duration);
+    clipMoveState = null;
+    document.body.classList.remove('clips-track-resize-active', 'clips-track-move-active');
+    renderClips();
+  });
+  $('#clipViewBackBtn').addEventListener('click', () => {
+    saveActiveClipFrames();
+    setTimelineMode('clips');
+    renderComposition(globalPlaybackFrame);
+    persist();
   });
 
   $('#importImageBtn').addEventListener('click', () => $('#imageInput').click());
@@ -1423,13 +1696,111 @@ import { Share } from '@capacitor/share';
     const enabled = $('#canvasGrid').classList.toggle('visible');
     event.currentTarget.classList.toggle('active', enabled);
   });
+  function renderComposition(frameNumber, includeReference = !isPlaying) {
+    drawStaticMedia(includeReference);
+    ctx.clearRect(0, 0, W, H);
+    octx.clearRect(0, 0, W, H);
+    const ordered = clips.filter((clip) => clip.type === 'animation')
+      .sort((a, b) => (Number(a.layer) || 0) - (Number(b.layer) || 0));
+    ordered.forEach((clip) => {
+      const start = Math.max(0, Number(clip.start) || 0);
+      const localFrame = Math.floor(frameNumber - start);
+      const duration = Number(clip.duration) || clip.frames?.length || 0;
+      if (localFrame < 0 || localFrame >= duration || !clip.frames?.length) return;
+      const frameIndex = Math.min(localFrame, clip.frames.length - 1);
+      if (clip.id === activeClipId && frames[frameIndex]) {
+        ctx.drawImage(frames[frameIndex], 0, 0);
+        return;
+      }
+      const image = mediaImage(clip.frames[frameIndex]);
+      if (image?.complete && image.naturalWidth) ctx.drawImage(image, 0, 0, W, H);
+    });
+    if (timelineMode === 'clips') {
+      playhead.style.left = `${frameNumber * 59 + 28}px`;
+      if (isPlaying) syncAudioToFrame(frameNumber);
+    }
+  }
+  function waitForImage(data) {
+    const image = mediaImage(data);
+    if (!image) return Promise.resolve(null);
+    if (image.complete) return Promise.resolve(image.naturalWidth ? image : null);
+    return new Promise((resolve) => {
+      image.addEventListener('load', () => resolve(image), { once: true });
+      image.addEventListener('error', () => resolve(null), { once: true });
+    });
+  }
+  async function exportCompositeData() {
+    saveActiveClipFrames();
+    const canvas = makeCanvas();
+    const context = canvas.getContext('2d');
+    for (const clip of clips.filter((item) => item.type === 'background').sort((a, b) => (a.layer || 0) - (b.layer || 0))) {
+      const image = await waitForImage(clip.mediaData);
+      if (image) context.drawImage(image, 0, 0, W, H);
+    }
+    if (timelineMode === 'frames') {
+      if (frames[current]) context.drawImage(frames[current], 0, 0);
+    } else {
+      for (const clip of clips.filter((item) => item.type === 'animation').sort((a, b) => (a.layer || 0) - (b.layer || 0))) {
+        const localFrame = Math.floor(globalPlaybackFrame - (Number(clip.start) || 0));
+        if (localFrame < 0 || localFrame >= (Number(clip.duration) || clip.frames?.length || 0)) continue;
+        const data = clip.frames?.[Math.min(localFrame, (clip.frames?.length || 1) - 1)];
+        const image = data && await waitForImage(data);
+        if (image) context.drawImage(image, 0, 0, W, H);
+      }
+    }
+    return canvas.toDataURL('image/png');
+  }
+  function syncAudioToFrame(frameNumber) {
+    const audioClips = clips.filter((clip) => clip.type === 'audio' && clip.mediaData);
+    const activeIds = new Set();
+    audioClips.forEach((clip) => {
+      const localFrame = frameNumber - (Number(clip.start) || 0);
+      if (localFrame < 0 || localFrame >= Number(clip.duration || 1)) return;
+      if (Number(clip.sourceDuration) > 0 && localFrame / fps >= Number(clip.sourceDuration)) return;
+      activeIds.add(clip.id);
+      let audio = audioElements.get(clip.id);
+      if (!audio) {
+        audio = new Audio(clip.mediaData);
+        audioElements.set(clip.id, audio);
+      }
+      const targetTime = Math.max(0, localFrame / fps);
+      if (audio.paused || Math.abs(audio.currentTime - targetTime) > 0.35) audio.currentTime = targetTime;
+      if (audio.paused) audio.play().catch(() => {});
+    });
+    audioElements.forEach((audio, id) => {
+      if (!activeIds.has(id)) audio.pause();
+    });
+  }
+  function pauseAllAudio() {
+    audioElements.forEach((audio) => audio.pause());
+  }
+  function updatePlaybackFrameView() {
+    const selected = activeClip();
+    if (selected?.type === 'animation') selected.current = current;
+    $('#frameStatus').textContent = `Fotograma ${current + 1} de ${frames.length}`;
+    framesRow.querySelectorAll('.frame-cell').forEach((cell, index) => cell.classList.toggle('selected', index === current));
+    playhead.style.left = `${framePlaybackCursor * 59 + 28}px`;
+  }
   function playbackTick() {
-    current = (current + 1) % frames.length;
+    if (timelineMode === 'clips') {
+      globalPlaybackFrame = (globalPlaybackFrame + 1) % timelineLength();
+      renderComposition(globalPlaybackFrame, false);
+      return;
+    }
+    const selected = activeClip();
+    const clipDuration = Math.max(frames.length, Number(selected?.duration) || frames.length);
+    framePlaybackCursor = (framePlaybackCursor + 1) % clipDuration;
+    current = Math.min(framePlaybackCursor, frames.length - 1);
+    if (selected?.type === 'animation') globalPlaybackFrame = (Number(selected.start) || 0) + framePlaybackCursor;
     drawMain();
-    syncFrameData();
+    updatePlaybackFrameView();
   }
   function startPlaybackTimer() {
     clearInterval(playTimer);
+    if (timelineMode === 'clips') {
+      renderComposition(globalPlaybackFrame, false);
+      syncAudioToFrame(globalPlaybackFrame);
+    }
     playTimer = setInterval(playbackTick, 1000 / fps);
   }
   function setFps(value) {
@@ -1449,17 +1820,15 @@ import { Share } from '@capacitor/share';
   function stopPlayback() {
     isPlaying = false;
     clearInterval(playTimer);
+    pauseAllAudio();
     syncFrameData();
   }
   function togglePlayback() {
-    if (isVideoClipActive()) {
-      notify('La reproducción de video estará disponible en una próxima versión');
-      return;
-    }
     if (isPlaying) {
       stopPlayback();
       return;
     }
+    if (timelineMode === 'frames') framePlaybackCursor = current;
     isPlaying = true;
     syncFrameData();
     startPlaybackTimer();
@@ -1474,8 +1843,9 @@ import { Share } from '@capacitor/share';
     await Share.share({ title: name, text: 'Creado con Lig Animación 2D', files: [file.uri], dialogTitle: 'Compartir archivo' });
   }
   $('#exportBtn').addEventListener('click', async () => {
-    const name = `${safeFileName(projectName)}-fotograma-${String(current + 1).padStart(2, '0')}.png`;
-    const dataUrl = frameData(frames[current]);
+    const exportFrame = timelineMode === 'clips' ? globalPlaybackFrame : current;
+    const name = `${safeFileName(projectName)}-fotograma-${String(exportFrame + 1).padStart(2, '0')}.png`;
+    const dataUrl = await exportCompositeData();
     if (Capacitor.isNativePlatform()) {
       try {
         await shareFile(name, dataUrl.split(',')[1]);
@@ -1499,7 +1869,7 @@ import { Share } from '@capacitor/share';
       brush: { size, opacity, smoothing, tip: brushTip, color }, frames: frames.map(frameData),
       clips: clips.map((clip) => clip.type === 'animation'
         ? { ...clip, frames: [...(clip.frames || [])] }
-        : { id: clip.id, name: clip.name, type: 'video', duration: clip.duration || 24 }),
+        : { ...clip }),
     };
   }
   $('#saveProjectBtn').addEventListener('click', async () => {
@@ -1650,13 +2020,7 @@ import { Share } from '@capacitor/share';
     fillTolerance = Number.isFinite(Number(record.fillTolerance)) ? Math.max(0, Math.min(100, Number(record.fillTolerance))) : 18;
     frames = incoming.length ? incoming : [blankFrame()];
     current = Math.max(0, Math.min(Number(record.current) || 0, frames.length - 1));
-    clips = (record.clips || []).map((clip) => clip.type === 'animation'
-      ? { ...clip, frames: [...(clip.frames || [])] }
-      : { ...clip });
-    if (!clips.length) {
-      const fallbackClip = makeAnimationClip('Animación 1', frames);
-      clips = [fallbackClip];
-    }
+    clips = normalizeClipData(record.clips, record.frames || [], record.current);
     activeClipId = clips.some((clip) => clip.id === record.activeClipId)
       ? record.activeClipId : (clips.find((clip) => clip.type === 'animation') || clips[0]).id;
     const loadedClip = activeClip();
@@ -1664,6 +2028,7 @@ import { Share } from '@capacitor/share';
       frames = await Promise.all(loadedClip.frames.map(restoreData));
       current = Math.max(0, Math.min(Number(loadedClip.current) || 0, frames.length - 1));
     }
+    globalPlaybackFrame = (Number(loadedClip?.start) || 0) + (loadedClip?.type === 'animation' ? current : 0);
     applyProjectBrush(record.brush);
     undoStack = [];
     redoStack = [];
@@ -1672,7 +2037,7 @@ import { Share } from '@capacitor/share';
     $('.info-card strong').textContent = projectName;
     setNavigationMode(false);
     setFpsDisplay();
-    drawMain();
+    setTimelineMode('clips');
     syncFrameData();
     renderClips();
     renderProjectList();
@@ -1832,6 +2197,9 @@ import { Share } from '@capacitor/share';
       $('#projectsModal').hidden = true;
       $('#projectSettingsModal').hidden = true;
       $('#brushSettingsModal').hidden = true;
+      $('#fillSettingsModal').hidden = true;
+      $('#clipsModal').hidden = true;
+      $('#clipTypeMenu').hidden = true;
       if (!$('#colorModal').hidden) closeColorPicker(true);
     }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
@@ -1870,16 +2238,53 @@ import { Share } from '@capacitor/share';
     if (event.code === 'Space') spaceDown = false;
   });
 
+  function normalizeClipData(inputClips, fallbackFrames = [], fallbackCurrent = 0) {
+    const types = new Set(['animation', 'video', 'background', 'reference', 'audio']);
+    if (!Array.isArray(inputClips)) inputClips = [];
+    let cursor = 0;
+    const normalized = inputClips.filter((clip) => clip && types.has(clip.type)).map((clip, index) => {
+      const id = typeof clip.id === 'string' ? clip.id : createId();
+      const frames = clip.type === 'animation'
+        ? (Array.isArray(clip.frames) && clip.frames.length ? clip.frames.filter((frame) => typeof frame === 'string' && frame.startsWith('data:image/')) : [...fallbackFrames])
+        : undefined;
+      const duration = Math.max(1, Math.min(clip.type === 'animation' ? 240 : 2400, Number(clip.duration) || frames?.length || (clip.type === 'video' ? 24 : 1)));
+      const savedStart = Number(clip.start);
+      const start = Number.isFinite(savedStart) ? Math.max(0, Math.min(2399, Math.round(savedStart)))
+        : ['animation', 'video', 'audio'].includes(clip.type) ? cursor : 0;
+      if (['animation', 'video', 'audio'].includes(clip.type)) cursor = Math.max(cursor, start + duration);
+      const normalizedClip = {
+        id,
+        name: typeof clip.name === 'string' && clip.name.trim() ? clip.name : `${clipTypeName(clip.type)} ${index + 1}`,
+        type: clip.type,
+        start,
+        layer: Math.max(0, Math.min(32, Number.isFinite(Number(clip.layer)) ? Number(clip.layer) : clip.type === 'background' ? 0 : index + 1)),
+        duration: clip.type === 'animation' ? Math.max(frames?.length || 1, duration) : duration,
+      };
+      if (frames) {
+        normalizedClip.frames = frames;
+        normalizedClip.current = Math.max(0, Math.min(Number(clip.current) || 0, frames.length - 1));
+      }
+      if (typeof clip.mediaData === 'string') {
+        const validImage = ['background', 'reference'].includes(clip.type) && clip.mediaData.startsWith('data:image/');
+        const validAudio = clip.type === 'audio' && clip.mediaData.startsWith('data:audio/');
+        if (validImage || validAudio) normalizedClip.mediaData = clip.mediaData;
+      }
+      if (Number.isFinite(Number(clip.sourceDuration)) && Number(clip.sourceDuration) > 0) normalizedClip.sourceDuration = Number(clip.sourceDuration);
+      if (clip.type === 'reference') normalizedClip.opacity = Math.max(0.05, Math.min(1, Number(clip.opacity) || 0.26));
+      return normalizedClip;
+    });
+    if (!normalized.some((clip) => clip.type === 'animation')) {
+      normalized.unshift({
+        id: createId(), name: 'Animación 1', type: 'animation', frames: [...fallbackFrames],
+        current: fallbackCurrent, duration: Math.max(1, fallbackFrames.length), start: 0, layer: 1,
+      });
+    }
+    return normalized;
+  }
   function normalizeProjectRecord(project) {
     const id = typeof project.id === 'string' ? project.id : createId();
     const savedFrames = Array.isArray(project.frames) ? project.frames : [];
-    const savedClips = Array.isArray(project.clips) ? project.clips.filter((clip) => clip && (clip.type === 'animation' || clip.type === 'video')).map((clip, index) => {
-      const clipId = typeof clip.id === 'string' ? clip.id : createId();
-      if (clip.type === 'video') return { id: clipId, name: typeof clip.name === 'string' ? clip.name : `Video ${index + 1}`, type: 'video', duration: Math.max(1, Math.min(240, Number(clip.duration) || 24)) };
-      const clipFrames = Array.isArray(clip.frames) && clip.frames.length ? clip.frames.filter((frame) => typeof frame === 'string' && frame.startsWith('data:image/')) : savedFrames;
-      return { id: clipId, name: typeof clip.name === 'string' ? clip.name : `Animación ${index + 1}`, type: 'animation', frames: clipFrames, current: Math.max(0, Number(clip.current) || 0), duration: clipFrames.length || 1 };
-    }) : [];
-    const clips = savedClips.length ? savedClips : [{ id: createId(), name: 'Animación 1', type: 'animation', frames: [...savedFrames], current: Number(project.current) || 0, duration: savedFrames.length || 1 }];
+    const clips = normalizeClipData(project.clips, savedFrames, Number(project.current) || 0);
     return {
       id,
       name: typeof project.name === 'string' && project.name.trim() ? project.name : 'Sin título',
@@ -1929,10 +2334,7 @@ import { Share } from '@capacitor/share';
     frames = await Promise.all((record.frames || []).map(restoreData));
     if (!frames.length) frames = [blankFrame()];
     current = Math.max(0, Math.min(Number(record.current) || 0, frames.length - 1));
-    clips = (record.clips || []).map((clip) => clip.type === 'animation'
-      ? { ...clip, frames: [...(clip.frames || [])] }
-      : { ...clip });
-    if (!clips.length) clips = [makeAnimationClip('Animación 1', frames)];
+    clips = normalizeClipData(record.clips, record.frames || [], record.current);
     activeClipId = clips.some((clip) => clip.id === record.activeClipId)
       ? record.activeClipId : (clips.find((clip) => clip.type === 'animation') || clips[0]).id;
     const startupClip = activeClip();
@@ -1940,12 +2342,13 @@ import { Share } from '@capacitor/share';
       frames = await Promise.all(startupClip.frames.map(restoreData));
       current = Math.max(0, Math.min(Number(startupClip.current) || 0, frames.length - 1));
     }
+    globalPlaybackFrame = (Number(startupClip?.start) || 0) + (startupClip?.type === 'animation' ? current : 0);
     $('#projectName').textContent = projectName;
     $('#settingsProjectName').textContent = projectName;
     $('.info-card strong').textContent = projectName;
     setFpsDisplay();
     resetCameraView();
-    drawMain();
+    setTimelineMode('clips');
     syncFrameData();
     renderClips();
     persist();
