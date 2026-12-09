@@ -38,7 +38,14 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   let clips = [];
   let activeClipId = '';
   let activeSublayerId = '';
-  let stretchFrameEnabled = false;
+  let stretchFrameEnabled = true;
+  let activeStretchBarFrame = null;
+  let stretchGripDragState = null;
+  let lastFrameTap = { index: -1, time: 0 };
+  let lastClipTap = { id: '', time: 0 };
+  let rulerScrubActive = false;
+  let resourceGroups = [];
+  let activeResourceGroupId = 'all';
   let selectedStretchFrames = new Set();
   let motionEditorFrame = 0;
   let motionTransformDraft = null;
@@ -56,7 +63,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   let lastClipDragId = '';
   let pendingAssetClipId = '';
   let pendingAssetType = '';
+  const MEDIA_CACHE_LIMIT = 140;
   const mediaImageCache = new Map();
+  const frameDataCache = new WeakMap();
   const audioElements = new Map();
   let current = 0;
   let fps = 12;
@@ -209,8 +218,16 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     return canvas;
   }
 
+  function invalidateFrameCache(canvas) {
+    if (canvas) frameDataCache.delete(canvas);
+  }
+
   function frameData(canvas) {
-    return canvas.toDataURL('image/png');
+    if (!canvas) return '';
+    if (frameDataCache.has(canvas)) return frameDataCache.get(canvas);
+    const data = canvas.toDataURL('image/png');
+    frameDataCache.set(canvas, data);
+    return data;
   }
 
   function restoreData(data) {
@@ -223,6 +240,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       const image = new Image();
       image.onload = () => {
         canvas.getContext('2d').drawImage(image, 0, 0, W, H);
+        frameDataCache.set(canvas, data);
         resolve(canvas);
       };
       image.onerror = () => resolve(canvas);
@@ -239,6 +257,22 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   function timelineUnit() {
     const value = Number.parseFloat(getComputedStyle($('#framesViewport')).getPropertyValue('--timeline-unit'));
     return Number.isFinite(value) && value > 0 ? value : 59;
+  }
+  function timelinePad() {
+    const value = Number.parseFloat(getComputedStyle($('#framesViewport')).getPropertyValue('--timeline-pad'));
+    return Number.isFinite(value) && value >= 0 ? value : 10;
+  }
+  function setPlayheadPosition(cursor, mode = timelineMode) {
+    const unit = timelineUnit();
+    const pad = timelinePad();
+    const safeCursor = Math.max(0, Number(cursor) || 0);
+    playhead.style.left = mode === 'clips'
+      ? `${pad + safeCursor * unit}px`
+      : `${pad + safeCursor * unit + unit / 2}px`;
+  }
+  function formatTimelineSeconds(frameCount) {
+    const seconds = Math.max(0, Number(frameCount) || 0) / Math.max(1, fps);
+    return `${seconds.toFixed(1).replace('.', ',')} s`;
   }
   function clipFrameBudget(clip) {
     return Math.max(1, 2400 - Math.max(0, Math.floor(Number(clip?.start) || 0)));
@@ -521,7 +555,16 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   }
   function mediaImage(data) {
     if (!data) return null;
-    if (mediaImageCache.has(data)) return mediaImageCache.get(data);
+    if (mediaImageCache.has(data)) {
+      const cached = mediaImageCache.get(data);
+      mediaImageCache.delete(data);
+      mediaImageCache.set(data, cached);
+      return cached;
+    }
+    if (mediaImageCache.size >= MEDIA_CACHE_LIMIT) {
+      const oldestKey = mediaImageCache.keys().next().value;
+      if (oldestKey !== undefined) mediaImageCache.delete(oldestKey);
+    }
     const image = new Image();
     mediaImageCache.set(data, image);
     image.onload = () => {
@@ -597,15 +640,43 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     return ({ animation: 'ANIMACIÓN', motion: 'MOVIMIENTO · KEYFRAMES', video: 'VIDEO · BETA', background: 'FONDO', reference: 'REFERENCIA', audio: 'AUDIO · MP3' })[type] || 'CAPA';
   }
   function updateFrameEditorControls() {
-    const editable = timelineMode === 'frames' && isEditableClip(activeClip());
+    const clip = activeClip();
+    const editable = timelineMode === 'frames' && isEditableClip(clip);
+    const isMotion = timelineMode === 'clips' && clip?.type === 'motion';
     $('#sublayersBtn').hidden = !editable;
-    $('#keyframeBtn').hidden = !editable;
-    $('#stretchFrameBtn').hidden = !editable || !stretchFrameEnabled;
-    $('#stretchFrameBtn').classList.toggle('selected', selectedStretchFrames.size > 0 && selectedStretchFrames.has(current));
-    const layer = editable ? activeSublayer() : null;
-    const hasKeyframe = Boolean(layer?.keyframes?.some((keyframe) => keyframe.frame === current));
-    $('#keyframeBtn').classList.toggle('selected', hasKeyframe);
-    $('#keyframeBtn').title = hasKeyframe ? 'Fotograma clave · editar en Subcapas' : 'Agregar fotograma clave';
+    $('#editClipFramesBtn').hidden = !(timelineMode === 'clips' && isEditableClip(clip));
+    $('#keyframeBtn').hidden = false;
+    $('#stretchFrameBtn').hidden = !editable;
+    $('#stretchFrameBtn').classList.toggle('selected', activeStretchBarFrame !== null || (selectedStretchFrames.size > 0 && selectedStretchFrames.has(current)));
+    if (editable) {
+      const layer = activeSublayer();
+      const hasKeyframe = Boolean(layer?.keyframes?.some((keyframe) => keyframe.frame === current));
+      $('#keyframeBtn').classList.toggle('selected', hasKeyframe);
+      $('#keyframeBtn').textContent = hasKeyframe ? '◆' : '◇';
+      $('#keyframeBtn').title = hasKeyframe ? 'Quitar/editar fotograma clave' : 'Agregar fotograma clave';
+    } else if (isMotion) {
+      const localFrame = Math.floor(globalPlaybackFrame - (Number(clip.start) || 0));
+      const inRange = localFrame >= 0 && localFrame < Math.max(1, Number(clip.duration) || 1);
+      const hasKeyframe = inRange && Boolean((clip.keyframes || []).some((keyframe) => keyframe.frame === localFrame));
+      $('#keyframeBtn').classList.toggle('selected', hasKeyframe);
+      $('#keyframeBtn').textContent = hasKeyframe ? '◆' : '◇';
+      $('#keyframeBtn').title = hasKeyframe ? 'Quitar keyframe de movimiento aquí' : 'Agregar keyframe de movimiento (Alight Motion)';
+    } else {
+      $('#keyframeBtn').classList.remove('selected');
+      $('#keyframeBtn').textContent = '◇';
+      $('#keyframeBtn').title = 'Rombo de keyframe (solo disponible en Movimiento de keyframes)';
+    }
+    updateTimelineSubbars();
+  }
+  function updateTimelineSubbars() {
+    const clip = activeClip();
+    const showMotionBar = timelineMode === 'clips' && clip?.type === 'motion' && !isPlaying;
+    const showStretchBar = timelineMode === 'frames' && isEditableClip(clip) && activeStretchBarFrame !== null && !isPlaying;
+    $('#motionKeyframeBar').hidden = !showMotionBar;
+    $('#inlineStretchBar').hidden = !showStretchBar;
+    $('#timeline').classList.toggle('has-subbar', showMotionBar || showStretchBar);
+    if (showMotionBar) renderMotionKeyframeBar(clip);
+    if (showStretchBar) renderInlineStretchBar();
   }
   function syncClipHeader() {
     const clip = activeClip();
@@ -721,7 +792,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     setSaveStatus('Guardando…');
     clearTimeout(saveDelay);
     saveDelay = setTimeout(async () => {
-      const saved = await writeProjectLibrary({ activeProjectId, projects });
+      const saved = await writeProjectLibrary({ activeProjectId, projects, resourceGroups });
       if (saved) setSaveStatus('Guardado');
       else {
         console.warn('No se pudo guardar el proyecto localmente.');
@@ -936,19 +1007,21 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     }
   }
 
-  function cloneFrames(source = frames) {
-    return source.map((frame) => {
-      const clone = makeCanvas();
-      clone.getContext('2d').drawImage(frame, 0, 0);
-      return clone;
-    });
+  function cloneSingleCanvas(source) {
+    const clone = makeCanvas();
+    if (source) clone.getContext('2d').drawImage(source, 0, 0);
+    return clone;
   }
 
-  function captureHistoryState() {
+  function cloneFrames(source = frames, onlyIndex = -1) {
+    return source.map((frame, index) => (onlyIndex < 0 || index === onlyIndex ? cloneSingleCanvas(frame) : frame));
+  }
+
+  function captureHistoryState(cloneAll = false) {
     const clip = activeClip();
     const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
     return {
-      frames: cloneFrames(),
+      frames: cloneFrames(frames, cloneAll ? -1 : current),
       current,
       clipId: clip?.id || '',
       sublayerId: layer?.id || '',
@@ -962,8 +1035,8 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       selectedStretchFrames: [...selectedStretchFrames],
     };
   }
-  function pushHistory() {
-    undoStack.push(captureHistoryState());
+  function pushHistory(cloneAll = false) {
+    undoStack.push(captureHistoryState(cloneAll));
     if (undoStack.length > 15) undoStack.shift();
     redoStack = [];
   }
@@ -971,20 +1044,26 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     undoStack = [];
     redoStack = [];
     selectedStretchFrames.clear();
+    activeStretchBarFrame = null;
+  }
+
+  function timelineEndFrame() {
+    const relevant = clips.filter((clip) => ['animation', 'motion', 'video', 'audio'].includes(clip.type));
+    if (!relevant.length) return 1;
+    return Math.min(2400, Math.max(1, ...relevant.map((clip) => {
+      const frameCount = isEditableClip(clip) ? clipTimelineDuration(clip) : 1;
+      return (Number(clip.start) || 0) + Math.max(1, Number(clip.duration) || frameCount || 1);
+    })));
   }
 
   function timelineLength() {
-    const relevant = clips.filter((clip) => ['animation', 'motion', 'video', 'audio'].includes(clip.type));
-    const endFrame = Math.max(1, ...relevant.map((clip) => {
-      const frameCount = isEditableClip(clip) ? clipTimelineDuration(clip) : 1;
-      return (Number(clip.start) || 0) + Math.max(1, Number(clip.duration) || frameCount || 1);
-    }));
-    return Math.min(2400, endFrame);
+    return timelineEndFrame();
   }
 
   function setTimelineMode(mode) {
     if (timelineMode !== mode && isPlaying) stopPlayback();
     timelineMode = mode === 'frames' ? 'frames' : 'clips';
+    if (timelineMode === 'clips') activeStretchBarFrame = null;
     $('#clipsTrack').hidden = timelineMode !== 'clips';
     $('#framesRow').hidden = timelineMode === 'clips';
     $('#clipViewBackBtn').hidden = timelineMode !== 'frames';
@@ -994,7 +1073,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     $('#timeline').classList.toggle('frame-editor-mode', timelineMode === 'frames');
     $('#timeline').classList.toggle('clip-editor-mode', timelineMode === 'clips');
     if (timelineMode === 'clips') {
-      $('#frameStatus').textContent = `Composición · ${clips.length} clips`;
+      $('#frameStatus').textContent = `${formatTimelineSeconds(globalPlaybackFrame)} / ${formatTimelineSeconds(timelineEndFrame())} · ${clips.length} clips`;
       drawStaticMedia();
       if (!isPlaying) renderComposition(globalPlaybackFrame);
     } else {
@@ -1006,14 +1085,20 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
 
   function renderClipRuler(length = timelineLength()) {
     ruler.replaceChildren();
-    for (let frame = 0; frame < length; frame++) {
+    const totalTicks = Math.max(length + 2, 12);
+    const halfStep = fps >= 8 ? Math.max(1, Math.round(fps / 2)) : 0;
+    for (let frame = 0; frame < totalTicks; frame++) {
       const tick = document.createElement('div');
-      tick.className = 'ruler-tick';
-      tick.textContent = String(frame + 1).padStart(2, '0');
+      const isMajor = frame % fps === 0;
+      const isHalf = !isMajor && halfStep > 0 && frame % halfStep === 0;
+      tick.className = `ruler-tick${isMajor ? ' second-major' : isHalf ? ' second-half' : ''}`;
+      if (isMajor) tick.textContent = `${Math.round(frame / fps)}s`;
+      else if (isHalf) tick.textContent = `${(frame / fps).toFixed(1)}s`;
+      else tick.textContent = `${frame + 1}`;
       ruler.appendChild(tick);
     }
     const unit = timelineUnit();
-    ruler.style.width = `${Math.max($('#framesViewport').clientWidth, length * unit)}px`;
+    ruler.style.width = `${Math.max($('#framesViewport').clientWidth - timelinePad(), totalTicks * unit)}px`;
   }
 
   function renderClips() {
@@ -1030,6 +1115,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       lane.style.top = `${layer * 36}px`;
       track.appendChild(lane);
     }
+    const unit = timelineUnit();
     clips.forEach((clip) => {
       const clipFrameCount = isEditableClip(clip) ? clipTimelineDuration(clip) : clip.frames?.length || 1;
       const duration = Math.max(1, Number(clip.duration) || clipFrameCount || 1);
@@ -1039,21 +1125,31 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       card.dataset.clipId = clip.id;
       const icon = document.createElement('span');
       icon.className = 'clip-layer-icon';
-      icon.textContent = ({ animation: '▤', motion: '⌁', video: '▶', background: '▧', reference: '◌', audio: '♫' })[clip.type] || '▤';
+      icon.textContent = ({ animation: '▤', motion: '◇', video: '▶', background: '▧', reference: '◌', audio: '♫' })[clip.type] || '▤';
       const copy = document.createElement('span');
       copy.className = 'clip-layer-copy';
       const title = document.createElement('strong');
       title.textContent = clip.name;
       const meta = document.createElement('span');
       const sublayerCount = isEditableClip(clip) ? getClipSublayers(clip).length : 0;
-      meta.textContent = `${clipTypeName(clip.type)} · ${duration} fotogramas · Capa ${layer + 1}${sublayerCount > 1 ? ` · ${sublayerCount} subcapas` : ''}`;
+      const targetCount = clip.type === 'motion' ? (clip.targets || []).length : 0;
+      meta.textContent = `${clipTypeName(clip.type)} · ${duration}f (${formatTimelineSeconds(duration)}) · Capa ${layer + 1}${sublayerCount > 1 ? ` · ${sublayerCount} subcapas` : ''}${clip.type === 'motion' ? ` · ${targetCount} capas` : ''}`;
       copy.append(title, meta);
       const actions = document.createElement('span');
       actions.className = 'clip-layer-actions';
+      if (clip.type === 'motion') {
+        const layersBtn = document.createElement('button');
+        layersBtn.type = 'button';
+        layersBtn.className = 'clip-motion-layers-card-btn';
+        layersBtn.dataset.action = 'motion-targets';
+        layersBtn.title = 'Ver o elegir clips dentro del movimiento';
+        layersBtn.textContent = '⊞ Capas';
+        actions.appendChild(layersBtn);
+      }
       const select = document.createElement('button');
       select.type = 'button';
       select.dataset.action = 'select';
-      select.title = 'Seleccionar clip';
+      select.title = isEditableClip(clip) ? 'Editar fotogramas del clip' : 'Seleccionar clip';
       select.setAttribute('aria-label', `Seleccionar ${clip.name}`);
       select.textContent = '↗';
       const remove = document.createElement('button');
@@ -1081,16 +1177,40 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       block.className = `timeline-clip-block ${clip.type}${clip.id === activeClipId ? ' selected' : ''}`;
       block.dataset.clipId = clip.id;
       block.dataset.layer = String(layer);
-      const unit = timelineUnit();
       block.style.left = `${Math.max(0, Number(clip.start) || 0) * unit}px`;
       block.style.top = `${layer * 36 + 4}px`;
       block.style.width = `${Math.max(unit - 7, duration * unit - 4)}px`;
-      block.title = `${clip.name} · ${duration} fotogramas · arrastra para mover o superponer`;
+      block.title = clip.type === 'motion'
+        ? `${clip.name} · toca para seleccionar; pulsa ⊞ para ver los clips dentro`
+        : `${clip.name} · ${duration}f · clic para seleccionar, doble clic para editar`;
       const blockName = document.createElement('strong');
       blockName.textContent = `${icon.textContent} ${clip.name}`;
       const blockDuration = document.createElement('small');
       blockDuration.textContent = `${duration}f`;
       block.append(blockName, blockDuration);
+      if (clip.type === 'motion') {
+        const kfOverlay = document.createElement('span');
+        kfOverlay.className = 'clip-inline-kfs';
+        const activeLocalFrame = clip.id === activeClipId
+          ? Math.floor(globalPlaybackFrame - (Number(clip.start) || 0)) : -1;
+        (clip.keyframes || []).forEach((keyframe) => {
+          const dot = document.createElement('span');
+          dot.className = `clip-inline-kf-dot${keyframe.frame === activeLocalFrame ? ' active' : ''}`;
+          dot.dataset.motionKfFrame = String(keyframe.frame);
+          dot.dataset.clipId = clip.id;
+          dot.style.left = `${Math.max(6, keyframe.frame * unit)}px`;
+          dot.title = `Keyframe en ${formatTimelineSeconds((Number(clip.start) || 0) + keyframe.frame)}`;
+          kfOverlay.appendChild(dot);
+        });
+        block.appendChild(kfOverlay);
+        const targetsBtn = document.createElement('span');
+        targetsBtn.className = 'clip-motion-layers-btn';
+        targetsBtn.dataset.motionTargets = clip.id;
+        targetsBtn.title = 'Ver clips dentro de Movimiento de keyframes';
+        targetsBtn.setAttribute('aria-label', `Ver capas dentro de ${clip.name}`);
+        targetsBtn.textContent = '⊞';
+        block.appendChild(targetsBtn);
+      }
       if (!['background', 'reference'].includes(clip.type)) {
         const resize = document.createElement('span');
         resize.className = 'clip-resize';
@@ -1101,19 +1221,22 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       track.appendChild(block);
     });
     const length = timelineLength();
-    const unit = timelineUnit();
-    const width = Math.max($('#framesViewport').clientWidth, length * unit + unit);
+    const width = Math.max($('#framesViewport').clientWidth - timelinePad(), (length + 2) * unit);
     track.style.width = `${width}px`;
     track.style.height = `${Math.max(1, maxLayer + 1) * 36}px`;
     track.dataset.length = String(length);
     $('#clipsCountLabel').textContent = `${clips.length} ${clips.length === 1 ? 'clip' : 'clips'}`;
-    if (timelineMode === 'clips') renderClipRuler(length);
+    if (timelineMode === 'clips') {
+      renderClipRuler(length);
+      $('#durationLabel').textContent = formatTimelineSeconds(length);
+      $('#frameStatus').textContent = `${formatTimelineSeconds(globalPlaybackFrame)} / ${formatTimelineSeconds(length)} · ${clips.length} clips`;
+    }
     const cursor = timelineMode === 'clips' ? globalPlaybackFrame : (isPlaying ? framePlaybackCursor : current);
-    playhead.style.left = `${cursor * unit + unit / 2}px`;
+    setPlayheadPosition(cursor, timelineMode);
     syncClipHeader();
   }
 
-  async function selectClip(id) {
+  async function selectClip(id, options = {}) {
     const target = clips.find((clip) => clip.id === id);
     if (!target) return;
     if (isPlaying) stopPlayback();
@@ -1130,9 +1253,14 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       frames = restored.length ? restored : [blankFrame()];
       current = Math.max(0, Math.min(Number(layer.current ?? target.current) || 0, frames.length - 1));
       syncFramePlaybackPosition();
-      setTimelineMode('frames');
-      drawMain();
-      syncFrameData();
+      if (options.stayInClipMode) {
+        setTimelineMode('clips');
+        renderComposition(globalPlaybackFrame);
+      } else {
+        setTimelineMode('frames');
+        drawMain();
+        syncFrameData();
+      }
     } else if (target.type === 'motion') {
       activeSublayerId = '';
       const start = Math.max(0, Number(target.start) || 0);
@@ -1142,7 +1270,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       motionTransformDraft = null;
       setTimelineMode('clips');
       renderComposition(globalPlaybackFrame);
-      openMotionEditor(target);
+      if (options.openTargetsModal) openMotionEditor(target);
     } else {
       activeSublayerId = '';
       globalPlaybackFrame = Math.max(0, Number(target.start) || 0);
@@ -1208,9 +1336,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     $('#clipTypeMenu').hidden = true;
     $('#clipsModal').hidden = true;
     globalPlaybackFrame = clip.start;
-    openMotionEditor(clip);
+    renderComposition(globalPlaybackFrame);
     persist();
-    notify('Movimiento De keyframes creado con las capas de animación seleccionadas');
+    notify('Movimiento De keyframes creado · usa ◇ para keyframes y ⊞ para elegir capas');
   }
   function addReferenceClip(importImage = false) {
     if (isPlaying) stopPlayback();
@@ -1698,6 +1826,77 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     persist();
     notify('Fotograma clave del movimiento eliminado');
   }
+  function toggleMotionKeyframeAtPlayhead(clip = activeClip()) {
+    if (!clip || clip.type !== 'motion') return false;
+    const start = Math.max(0, Number(clip.start) || 0);
+    const duration = Math.max(1, Number(clip.duration) || 1);
+    const localFrame = Math.floor(globalPlaybackFrame - start);
+    if (localFrame < 0 || localFrame >= duration) {
+      notify('Coloca el cabezal sobre el clip de Movimiento para añadir un keyframe');
+      return false;
+    }
+    motionEditorFrame = localFrame;
+    const exists = (clip.keyframes || []).some((keyframe) => keyframe.frame === localFrame);
+    if (exists) {
+      deleteMotionKeyframe();
+    } else {
+      saveMotionKeyframe(clip);
+    }
+    return true;
+  }
+  function renderMotionKeyframeBar(clip = activeClip()) {
+    if (!clip || clip.type !== 'motion') return;
+    const start = Math.max(0, Number(clip.start) || 0);
+    const duration = Math.max(1, Number(clip.duration) || 1);
+    const rawLocal = Math.floor(globalPlaybackFrame - start);
+    const clampedLocal = Math.max(0, Math.min(duration - 1, rawLocal));
+    const inRange = rawLocal >= 0 && rawLocal < duration;
+    const value = motionTransformAtFrame(clip, clampedLocal);
+    const keyframes = (clip.keyframes || []).slice().sort((a, b) => a.frame - b.frame);
+    const hasHere = inRange && keyframes.some((keyframe) => keyframe.frame === rawLocal);
+    $('#mkbClipName').textContent = `${clip.name} (${(clip.targets || []).length} capas)`;
+    $('#mkbTimeLabel').textContent = `${formatTimelineSeconds(globalPlaybackFrame)} · f${clampedLocal + 1}${inRange ? '' : ' (fuera)'}`;
+    $('#mkbToggleBtn').textContent = hasHere ? '◆' : '◇';
+    $('#mkbToggleBtn').classList.toggle('active', hasHere);
+    $('#mkbPrevBtn').disabled = !keyframes.some((keyframe) => keyframe.frame < rawLocal);
+    $('#mkbNextBtn').disabled = !keyframes.some((keyframe) => keyframe.frame > rawLocal);
+    $('#mkbX').value = String(Math.round(value.x));
+    $('#mkbY').value = String(Math.round(value.y));
+    $('#mkbScale').value = String(Math.round(value.scale * 100));
+    $('#mkbRot').value = String(Math.round(value.rotation));
+    $('#mkbXVal').textContent = `${Math.round(value.x)}`;
+    $('#mkbYVal').textContent = `${Math.round(value.y)}`;
+    $('#mkbScaleVal').textContent = `${Math.round(value.scale * 100)}%`;
+    $('#mkbRotVal').textContent = `${Math.round(value.rotation)}°`;
+  }
+  function updateMotionBarTransform(commitKeyframe = false) {
+    const clip = activeClip();
+    if (clip?.type !== 'motion') return;
+    const start = Math.max(0, Number(clip.start) || 0);
+    const duration = Math.max(1, Number(clip.duration) || 1);
+    let localFrame = Math.floor(globalPlaybackFrame - start);
+    if (localFrame < 0 || localFrame >= duration) {
+      localFrame = Math.max(0, Math.min(duration - 1, localFrame));
+      globalPlaybackFrame = start + localFrame;
+    }
+    motionEditorFrame = localFrame;
+    const nextValue = normalizedTransform({
+      x: Number($('#mkbX').value),
+      y: Number($('#mkbY').value),
+      scale: Number($('#mkbScale').value) / 100,
+      rotation: Number($('#mkbRot').value),
+    });
+    motionTransformDraft = { clipId: clip.id, frame: localFrame, value: nextValue };
+    $('#mkbXVal').textContent = `${Math.round(nextValue.x)}`;
+    $('#mkbYVal').textContent = `${Math.round(nextValue.y)}`;
+    $('#mkbScaleVal').textContent = `${Math.round(nextValue.scale * 100)}%`;
+    $('#mkbRotVal').textContent = `${Math.round(nextValue.rotation)}°`;
+    if (commitKeyframe) {
+      saveMotionKeyframe(clip);
+    } else {
+      renderComposition(globalPlaybackFrame);
+    }
+  }
   function openSublayers() {
     if (!isEditableClip(activeClip())) return notify('Selecciona un clip de animación o referencia');
     if (isPlaying) stopPlayback();
@@ -1776,6 +1975,38 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     persist();
   }
 
+  function applySingleFrameExposure(index, nextExposure, recordHistory = true) {
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    if (!layer) return 1;
+    const durations = getSublayerDurations(clip, layer);
+    if (index < 0 || index >= durations.length) return 1;
+    const untouchedDuration = durations.reduce((sum, duration, i) => sum + (i === index ? 0 : duration), 0);
+    const maxExposure = Math.max(1, Math.min(120, clipFrameBudget(clip) - untouchedDuration));
+    const applied = Math.max(1, Math.min(maxExposure, Math.round(nextExposure)));
+    if (recordHistory) pushHistory();
+    durations[index] = applied;
+    setSublayerDurations(clip, layer, durations);
+    clip.duration = clipTimelineDuration(clip);
+    syncFramePlaybackPosition();
+    drawMain();
+    syncFrameData();
+    renderClips();
+    persist();
+    return applied;
+  }
+
+  function renderInlineStretchBar() {
+    const bar = $('#inlineStretchBar');
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    if (!bar || !layer || activeStretchBarFrame === null) return;
+    const idx = Math.max(0, Math.min(frames.length - 1, activeStretchBarFrame));
+    const exposure = getSublayerDurations(clip, layer)[idx] || 1;
+    $('#inlineStretchLabel').textContent = `Fotograma ${idx + 1} · ${exposure}f (${formatTimelineSeconds(exposure)})`;
+    $('#inlineStretchRange').value = String(exposure);
+  }
+
   function syncFrameData() {
     framesRow.replaceChildren();
     ruler.replaceChildren();
@@ -1789,32 +2020,61 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       tick.textContent = String(frame + 1).padStart(2, '0');
       ruler.appendChild(tick);
     }
+    const unit = timelineUnit();
     frames.forEach((frame, index) => {
       const exposure = durations[index] || 1;
       const hasKeyframe = Boolean(timelineLayer?.keyframes?.some((keyframe) => keyframe.frame === index));
       const isStretchSelected = selectedStretchFrames.has(index);
+      const isStretchActive = activeStretchBarFrame === index;
       const cell = document.createElement('button');
       cell.type = 'button';
-      cell.className = `frame-cell${index === current ? ' selected' : ''}${hasKeyframe ? ' keyframe' : ''}${isStretchSelected ? ' stretch-selected' : ''}`;
-      const unit = timelineUnit();
+      cell.className = `frame-cell${index === current ? ' selected' : ''}${hasKeyframe ? ' keyframe' : ''}${isStretchSelected ? ' stretch-selected' : ''}${isStretchActive ? ' stretch-active' : ''}`;
+      cell.dataset.frameIndex = String(index);
       cell.style.width = `${Math.max(49, exposure * unit - 3)}px`;
       cell.setAttribute('aria-label', `Fotograma ${index + 1}, exposición ${exposure} ${exposure === 1 ? 'fotograma' : 'fotogramas'}${hasKeyframe ? ', con fotograma clave' : ''}`);
-      cell.title = `Fotograma ${index + 1} · exposición ${exposure}f${hasKeyframe ? ' · Fotograma clave' : ''}${stretchFrameEnabled ? ' · Shift + clic o mantén pulsado para agrupar' : ''}`;
+      cell.title = `Fotograma ${index + 1} · exposición ${exposure}f · doble clic para estirar`;
       const thumb = document.createElement('canvas');
       thumb.width = 160;
       thumb.height = 90;
       thumb.getContext('2d').drawImage(frame, 0, 0, 160, 90);
       cell.appendChild(thumb);
+      if (exposure > 1) {
+        const expPill = document.createElement('span');
+        expPill.className = 'frame-exposure-pill';
+        expPill.textContent = `${exposure}f`;
+        cell.appendChild(expPill);
+      }
       const number = document.createElement('span');
       number.className = 'frame-number';
       number.textContent = String(index + 1).padStart(2, '0');
       cell.appendChild(number);
+      if (isStretchActive) {
+        const grip = document.createElement('span');
+        grip.className = 'frame-stretch-grip';
+        grip.textContent = '↔';
+        grip.title = 'Arrastra horizontalmente para estirar o encoger';
+        grip.addEventListener('pointerdown', (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          grip.classList.add('dragging');
+          grip.setPointerCapture?.(event.pointerId);
+          stretchGripDragState = {
+            index,
+            startX: event.clientX,
+            startExposure: exposure,
+            lastApplied: exposure,
+            pointerId: event.pointerId,
+          };
+        });
+        cell.appendChild(grip);
+      }
       let frameHoldTimer = null;
       let frameHoldTriggered = false;
       cell.addEventListener('pointerdown', (event) => {
+        if (event.target.closest('.frame-stretch-grip')) return;
         clearTimeout(frameHoldTimer);
         frameHoldTriggered = false;
-        if (!stretchFrameEnabled || event.pointerType === 'mouse') return;
+        if (event.pointerType === 'mouse') return;
         frameHoldTimer = setTimeout(() => {
           frameHoldTriggered = true;
           selectFrame(index, { multi: true });
@@ -1827,26 +2087,36 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
         frameHoldTriggered = false;
       });
       cell.addEventListener('click', (event) => {
+        if (event.target.closest('.frame-stretch-grip')) return;
         if (frameHoldTriggered) { frameHoldTriggered = false; return; }
+        const now = Date.now();
+        const isDouble = lastFrameTap.index === index && (now - lastFrameTap.time) < 380;
+        lastFrameTap = { index, time: now };
+        if (isDouble && !event.shiftKey) {
+          activeStretchBarFrame = activeStretchBarFrame === index ? null : index;
+          selectFrame(index);
+          if (activeStretchBarFrame === index) notify('Arrastra la barra ↔ del fotograma o usa el deslizador para estirarlo');
+          return;
+        }
+        if (activeStretchBarFrame !== null && activeStretchBarFrame !== index) activeStretchBarFrame = null;
         selectFrame(index, { shiftKey: event.shiftKey });
       });
       framesRow.appendChild(cell);
     });
     const editableLayer = timelineMode === 'frames' && isEditableClip(clip) ? activeSublayer(clip) : null;
     const currentExposure = editableLayer ? (durations[current] || 1) : 1;
-    const unit = timelineUnit();
     $('#frameStatus').textContent = timelineMode === 'clips'
-      ? `Composición · ${clips.length} clips`
+      ? `${formatTimelineSeconds(globalPlaybackFrame)} / ${formatTimelineSeconds(timelineEndFrame())} · ${clips.length} clips`
       : `${editableLayer ? `${editableLayer.name} · ` : ''}Fotograma ${current + 1} de ${frames.length} · ${currentExposure}f`;
-    ruler.style.width = `${Math.max($('#framesViewport').clientWidth, totalTimelineFrames * unit)}px`;
-    framesRow.style.width = `${Math.max($('#framesViewport').clientWidth, totalTimelineFrames * unit)}px`;
+    ruler.style.width = `${Math.max($('#framesViewport').clientWidth - timelinePad(), totalTimelineFrames * unit)}px`;
+    framesRow.style.width = `${Math.max($('#framesViewport').clientWidth - timelinePad(), totalTimelineFrames * unit)}px`;
     $('#frameCountMetric').textContent = String(frames.length).padStart(2, '0');
     const clipDurationFrames = timelineMode === 'frames' ? Math.max(clipTimelineDuration(clip), Number(clip?.duration) || 0) : timelineLength();
-    $('#durationLabel').textContent = `${(clipDurationFrames / fps).toFixed(1).replace('.', ',')} s`;
+    $('#durationLabel').textContent = formatTimelineSeconds(clipDurationFrames);
     const cursor = timelineMode === 'frames' && editableLayer
       ? (isPlaying ? framePlaybackCursor : sublayerFrameStartTime(clip, editableLayer, current))
       : timelineMode === 'clips' ? globalPlaybackFrame : current;
-    playhead.style.left = `${cursor * unit + unit / 2}px`;
+    setPlayheadPosition(cursor, timelineMode);
     $('#playBtn').classList.toggle('playing', isPlaying);
     $('#playBtn').innerHTML = isPlaying
       ? '<svg viewBox="0 0 24 24"><path d="M7 5h4v14H7zm7 0h4v14h-4z"/></svg><span>Pausar</span>'
@@ -1866,11 +2136,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const clip = activeClip();
     const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
     current = Math.max(0, Math.min(frames.length - 1, index));
-    if (stretchFrameEnabled && (options.shiftKey || options.multi) && selectedStretchFrames.size > 0) {
+    if ((options.shiftKey || options.multi) && selectedStretchFrames.size > 0) {
       if (selectedStretchFrames.has(current) && selectedStretchFrames.size > 1) selectedStretchFrames.delete(current);
       else selectedStretchFrames.add(current);
     } else {
-      selectedStretchFrames = stretchFrameEnabled ? new Set([current]) : new Set();
+      selectedStretchFrames = new Set([current]);
     }
     if (layer) layer.current = current;
     syncFramePlaybackPosition();
@@ -1891,13 +2161,17 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const clip = activeClip();
     const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
     if (!layer) return notify('Abre primero un clip de animación o referencia');
-    if (!stretchFrameEnabled) return notify('Activa Estirar Frame (Beta) desde Opciones del proyecto');
-    if (!selectedStretchFrames.size) selectedStretchFrames = new Set([current]);
-    const exposure = getSublayerDurations(clip, layer)[current] || 1;
-    $('#stretchFrameRange').value = String(exposure);
-    $('#stretchFrameValue').textContent = `${exposure} ${exposure === 1 ? 'fotograma' : 'fotogramas'}`;
-    refreshStretchFrameSelectionLabel();
-    $('#stretchFrameModal').hidden = false;
+    if (selectedStretchFrames.size > 1) {
+      const exposure = getSublayerDurations(clip, layer)[current] || 1;
+      $('#stretchFrameRange').value = String(exposure);
+      $('#stretchFrameValue').textContent = `${exposure} ${exposure === 1 ? 'fotograma' : 'fotogramas'}`;
+      refreshStretchFrameSelectionLabel();
+      $('#stretchFrameModal').hidden = false;
+      return;
+    }
+    activeStretchBarFrame = activeStretchBarFrame === current ? null : current;
+    syncFrameData();
+    if (activeStretchBarFrame !== null) notify('Arrastra ↔ en el fotograma o usa la barra para estirarlo');
   }
   function applyFrameExposureToSelection(allFrames = false) {
     const clip = activeClip();
@@ -2235,7 +2509,10 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     } else {
       motionTransformDraft = { clipId: state.clipId, frame: state.frame, value: state.previewTransform };
     }
-    if (timelineMode === 'clips') renderComposition(globalPlaybackFrame);
+    if (timelineMode === 'clips') {
+      renderComposition(globalPlaybackFrame);
+      if (state.kind === 'motion') renderMotionKeyframeBar(activeClip());
+    }
     else drawMain();
   }
   function cancelFrameTransform() {
@@ -2335,6 +2612,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const frameContext = frames[current].getContext('2d');
     frameContext.clearRect(0, 0, W, H);
     frameContext.drawImage(art, 0, 0);
+    invalidateFrameCache(frames[current]);
   }
 
   function showGestureHud(message, timeout = 0) {
@@ -2885,10 +3163,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
     const totalDuration = layer ? sublayerTimelineDuration(clip, layer) : frames.length;
     if (frames.length >= 2400 || totalDuration >= clipFrameBudget(clip)) return notify('El clip ya alcanzó el límite de 2400 fotogramas');
-    pushHistory();
+    pushHistory(true);
     current += 1;
     insertActiveFrame(current, blankFrame(), 1);
-    selectedStretchFrames = stretchFrameEnabled ? new Set([current]) : new Set();
+    activeStretchBarFrame = null;
+    selectedStretchFrames = new Set([current]);
     keyframeDraft = null;
     keyframeDraftKey = '';
     syncFramePlaybackPosition();
@@ -2904,7 +3183,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const totalDuration = durations.reduce((sum, value) => sum + value, 0);
     const remainingDuration = clipFrameBudget(clip) - totalDuration;
     if (frames.length >= 2400 || remainingDuration < 1) return notify('El clip ya alcanzó el límite de 2400 fotogramas');
-    pushHistory();
+    pushHistory(true);
     const exposure = Math.min(durations[current] || 1, remainingDuration);
     const duplicatedTransform = layer?.keyframes?.length ? transformAtFrame(layer, current) : null;
     const clone = makeCanvas();
@@ -2915,7 +3194,8 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       layer.keyframes.push({ frame: current, ...duplicatedTransform });
       layer.keyframes.sort((a, b) => a.frame - b.frame);
     }
-    selectedStretchFrames = stretchFrameEnabled ? new Set([current]) : new Set();
+    activeStretchBarFrame = null;
+    selectedStretchFrames = new Set([current]);
     keyframeDraft = null;
     keyframeDraftKey = '';
     syncFramePlaybackPosition();
@@ -2926,10 +3206,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   });
   $('#deleteFrameBtn').addEventListener('click', () => {
     if (frames.length <= 1) return notify('Debe quedar al menos un fotograma');
-    pushHistory();
+    pushHistory(true);
     removeActiveFrame(current);
     current = Math.min(current, frames.length - 1);
-    selectedStretchFrames = stretchFrameEnabled ? new Set([current]) : new Set();
+    activeStretchBarFrame = null;
+    selectedStretchFrames = new Set([current]);
     keyframeDraft = null;
     keyframeDraftKey = '';
     syncFramePlaybackPosition();
@@ -2998,16 +3279,142 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     renderClips();
     persist();
   });
+  function seekClipEditorTo(frame) {
+    const length = timelineLength();
+    globalPlaybackFrame = Math.max(0, Math.min(length, Math.floor(Number(frame) || 0)));
+    const clip = activeClip();
+    if (clip?.type === 'motion') {
+      motionEditorFrame = Math.max(0, Math.min(Math.max(1, Number(clip.duration) || 1) - 1,
+        globalPlaybackFrame - (Number(clip.start) || 0)));
+      motionTransformDraft = null;
+      if (!$('#motionEditorModal').hidden) renderMotionEditor(clip);
+    }
+    renderComposition(globalPlaybackFrame);
+    renderClips();
+  }
+  function triggerKeyframeWarning(message) {
+    const btn = $('#keyframeBtn');
+    btn.classList.remove('warning-shake');
+    void btn.offsetWidth;
+    btn.classList.add('warning-shake');
+    setTimeout(() => btn.classList.remove('warning-shake'), 380);
+    notify(message);
+  }
   $('#keyframeBtn').addEventListener('click', () => {
     if (isPlaying) stopPlayback();
+    if (timelineMode === 'clips') {
+      const clip = activeClip();
+      if (clip?.type !== 'motion') {
+        triggerKeyframeWarning('⚠ El rombo de keyframes solo funciona en un clip de Movimiento de keyframes');
+        return;
+      }
+      if (!toggleMotionKeyframeAtPlayhead(clip)) {
+        const btn = $('#keyframeBtn');
+        btn.classList.remove('warning-shake');
+        void btn.offsetWidth;
+        btn.classList.add('warning-shake');
+        setTimeout(() => btn.classList.remove('warning-shake'), 380);
+      }
+      return;
+    }
     const layer = activeSublayer();
     if (layer?.keyframes?.some((keyframe) => keyframe.frame === current)) deleteCurrentKeyframe();
     else saveCurrentKeyframe();
+  });
+  $('#jumpStartBtn').addEventListener('click', () => {
+    if (isPlaying) stopPlayback();
+    $('#framesViewport').scrollLeft = 0;
+    if (timelineMode === 'clips') {
+      seekClipEditorTo(0);
+    } else {
+      selectFrame(0);
+    }
+  });
+  $('#jumpEndBtn').addEventListener('click', () => {
+    if (isPlaying) stopPlayback();
+    const viewport = $('#framesViewport');
+    if (timelineMode === 'clips') {
+      const endFrame = timelineEndFrame();
+      seekClipEditorTo(endFrame);
+      viewport.scrollLeft = Math.max(0, timelinePad() + endFrame * timelineUnit() - viewport.clientWidth + 64);
+    } else {
+      selectFrame(frames.length - 1);
+      viewport.scrollLeft = Math.max(0, viewport.scrollWidth - viewport.clientWidth);
+    }
+  });
+  $('#editClipFramesBtn').addEventListener('click', () => {
+    const clip = activeClip();
+    if (isEditableClip(clip)) selectClip(clip.id);
+  });
+  $('#mkbToggleBtn').addEventListener('click', () => {
+    if (isPlaying) stopPlayback();
+    toggleMotionKeyframeAtPlayhead(activeClip());
+  });
+  $('#mkbPrevBtn').addEventListener('click', () => {
+    const clip = activeClip();
+    if (clip?.type !== 'motion') return;
+    const local = Math.floor(globalPlaybackFrame - (Number(clip.start) || 0));
+    const prev = [...(clip.keyframes || [])].sort((a, b) => a.frame - b.frame).reverse().find((k) => k.frame < local);
+    if (prev) seekClipEditorTo((Number(clip.start) || 0) + prev.frame);
+  });
+  $('#mkbNextBtn').addEventListener('click', () => {
+    const clip = activeClip();
+    if (clip?.type !== 'motion') return;
+    const local = Math.floor(globalPlaybackFrame - (Number(clip.start) || 0));
+    const next = [...(clip.keyframes || [])].sort((a, b) => a.frame - b.frame).find((k) => k.frame > local);
+    if (next) seekClipEditorTo((Number(clip.start) || 0) + next.frame);
+  });
+  ['mkbX', 'mkbY', 'mkbScale', 'mkbRot'].forEach((id) => {
+    $(`#${id}`).addEventListener('input', () => updateMotionBarTransform(false));
+    $(`#${id}`).addEventListener('change', () => updateMotionBarTransform(true));
+  });
+  $('#mkbMoveCanvasBtn').addEventListener('click', () => setTool('moveFrame'));
+  $('#mkbTargetsBtn').addEventListener('click', () => {
+    const clip = activeClip();
+    if (clip?.type === 'motion') openMotionEditor(clip);
   });
   $('#keyframeEditor').addEventListener('input', updateKeyframeDraftFromControls);
   $('#keyframeApplyBtn').addEventListener('click', saveCurrentKeyframe);
   $('#keyframeDeleteBtn').addEventListener('click', deleteCurrentKeyframe);
   $('#stretchFrameBtn').addEventListener('click', openStretchFrameEditor);
+  $('#inlineStretchRange').addEventListener('input', (event) => {
+    if (activeStretchBarFrame === null) return;
+    applySingleFrameExposure(activeStretchBarFrame, Number(event.target.value) || 1, false);
+  });
+  $('#inlineStretchRange').addEventListener('change', (event) => {
+    if (activeStretchBarFrame === null) return;
+    applySingleFrameExposure(activeStretchBarFrame, Number(event.target.value) || 1, true);
+  });
+  $('#inlineStretchMinus').addEventListener('click', () => {
+    if (activeStretchBarFrame === null) return;
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    if (!layer) return;
+    const cur = getSublayerDurations(clip, layer)[activeStretchBarFrame] || 1;
+    applySingleFrameExposure(activeStretchBarFrame, Math.max(1, cur - 1), true);
+  });
+  $('#inlineStretchPlus').addEventListener('click', () => {
+    if (activeStretchBarFrame === null) return;
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    if (!layer) return;
+    const cur = getSublayerDurations(clip, layer)[activeStretchBarFrame] || 1;
+    applySingleFrameExposure(activeStretchBarFrame, Math.min(120, cur + 1), true);
+  });
+  $('#inlineStretchModalBtn').addEventListener('click', () => {
+    const clip = activeClip();
+    const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+    if (!layer) return;
+    const exposure = getSublayerDurations(clip, layer)[current] || 1;
+    $('#stretchFrameRange').value = String(exposure);
+    $('#stretchFrameValue').textContent = `${exposure} ${exposure === 1 ? 'fotograma' : 'fotogramas'}`;
+    refreshStretchFrameSelectionLabel();
+    $('#stretchFrameModal').hidden = false;
+  });
+  $('#inlineStretchDoneBtn').addEventListener('click', () => {
+    activeStretchBarFrame = null;
+    syncFrameData();
+  });
   $('#stretchFrameRange').addEventListener('input', (event) => {
     const exposure = Math.max(1, Number(event.target.value) || 1);
     $('#stretchFrameValue').textContent = `${exposure} ${exposure === 1 ? 'fotograma' : 'fotogramas'}`;
@@ -3017,14 +3424,6 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   $('#closeStretchFrame').addEventListener('click', () => { $('#stretchFrameModal').hidden = true; });
   $('#stretchFrameModal').addEventListener('click', (event) => {
     if (event.target.id === 'stretchFrameModal') event.currentTarget.hidden = true;
-  });
-  $('#stretchFrameSettingToggle').addEventListener('change', (event) => {
-    stretchFrameEnabled = event.target.checked;
-    if (!stretchFrameEnabled) selectedStretchFrames.clear();
-    updateFrameEditorControls();
-    syncFrameData();
-    persist();
-    notify(stretchFrameEnabled ? 'Estirar Frame (Beta) activado' : 'Estirar Frame (Beta) desactivado');
   });
   $('#motionTargets').addEventListener('change', (event) => {
     const checkbox = event.target.closest('[data-motion-target-clip]');
@@ -3037,6 +3436,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     pushHistory();
     clip.targets = [...selected.values()];
     renderMotionTargets(clip);
+    renderClips();
     renderComposition(globalPlaybackFrame);
     persist();
   });
@@ -3048,6 +3448,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     pushHistory();
     clip.targets = clip.targets?.length === all.length ? [] : all;
     renderMotionEditor(clip);
+    renderClips();
     renderComposition(globalPlaybackFrame);
     persist();
   });
@@ -3118,31 +3519,79 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const clip = clips.find((item) => item.id === card.dataset.clipId);
     if (action === 'delete') removeClip(card.dataset.clipId);
     else if (action === 'asset' && clip) chooseClipAsset(clip);
+    else if (action === 'motion-targets' && clip) selectClip(clip.id, { openTargetsModal: true });
     else selectClip(card.dataset.clipId);
   });
+  function scrubRulerAtClientX(clientX) {
+    const unit = timelineUnit();
+    const rulerRect = ruler.getBoundingClientRect();
+    const rawFrame = Math.floor((clientX - rulerRect.left + 4) / unit);
+    if (timelineMode === 'clips') {
+      seekClipEditorTo(Math.max(0, Math.min(timelineLength(), rawFrame)));
+    } else {
+      const clip = activeClip();
+      const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
+      const targetIndex = layer ? sublayerFrameIndexAtTime(clip, layer, Math.max(0, rawFrame)) : Math.max(0, Math.min(frames.length - 1, rawFrame));
+      if (targetIndex !== current) selectFrame(targetIndex);
+    }
+  }
+  ruler.addEventListener('pointerdown', (event) => {
+    if (isPlaying) stopPlayback();
+    rulerScrubActive = true;
+    ruler.setPointerCapture?.(event.pointerId);
+    scrubRulerAtClientX(event.clientX);
+  });
+  ruler.addEventListener('pointermove', (event) => {
+    if (!rulerScrubActive) return;
+    scrubRulerAtClientX(event.clientX);
+  });
+  ruler.addEventListener('pointerup', () => { rulerScrubActive = false; });
+  ruler.addEventListener('pointercancel', () => { rulerScrubActive = false; });
+
   $('#clipsTrack').addEventListener('click', (event) => {
+    const kfDot = event.target.closest('[data-motion-kf-frame]');
+    if (kfDot) {
+      event.stopPropagation();
+      const clip = clips.find((item) => item.id === kfDot.dataset.clipId);
+      if (clip) {
+        activeClipId = clip.id;
+        seekClipEditorTo((Number(clip.start) || 0) + Number(kfDot.dataset.motionKfFrame));
+      }
+      return;
+    }
+    const motionTargetsBtn = event.target.closest('[data-motion-targets]');
+    if (motionTargetsBtn) {
+      event.stopPropagation();
+      selectClip(motionTargetsBtn.dataset.motionTargets, { openTargetsModal: true });
+      return;
+    }
     const block = event.target.closest('.timeline-clip-block');
     if (block) {
       if (lastClipDragId === block.dataset.clipId) {
         lastClipDragId = '';
         return;
       }
-      if (!event.target.closest('.clip-resize')) selectClip(block.dataset.clipId);
+      if (!event.target.closest('.clip-resize')) {
+        const clip = clips.find((item) => item.id === block.dataset.clipId);
+        if (!clip) return;
+        const now = Date.now();
+        const isDouble = lastClipTap.id === clip.id && (now - lastClipTap.time) < 380;
+        lastClipTap = { id: clip.id, time: now };
+        if (isEditableClip(clip)) {
+          if (isDouble) selectClip(clip.id);
+          else selectClip(clip.id, { stayInClipMode: true });
+        } else {
+          selectClip(clip.id, { openTargetsModal: false });
+        }
+      }
       return;
     }
-    const viewport = $('#framesViewport');
-    const rect = viewport.getBoundingClientRect();
-    globalPlaybackFrame = Math.max(0, Math.floor((event.clientX - rect.left + viewport.scrollLeft) / timelineUnit()));
-    if (activeClip()?.type === 'motion') {
-      motionEditorFrame = Math.max(0, Math.min(Math.max(1, Number(activeClip().duration) || 1) - 1,
-        globalPlaybackFrame - (Number(activeClip().start) || 0)));
-      motionTransformDraft = null;
-      if (!$('#motionEditorModal').hidden) renderMotionEditor(activeClip());
-    }
-    renderComposition(globalPlaybackFrame);
-    renderClips();
+    const trackRect = $('#clipsTrack').getBoundingClientRect();
+    const frame = Math.max(0, Math.min(timelineLength(), Math.floor((event.clientX - trackRect.left + 4) / timelineUnit())));
+    seekClipEditorTo(frame);
   });
   $('#clipsTrack').addEventListener('pointerdown', (event) => {
+    if (event.target.closest('[data-motion-targets], [data-motion-kf-frame]')) return;
     const handle = event.target.closest('[data-resize-clip]');
     if (handle) {
       const clip = clips.find((item) => item.id === handle.dataset.resizeClip);
@@ -3162,6 +3611,15 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     block.setPointerCapture?.(event.pointerId);
   });
   window.addEventListener('pointermove', (event) => {
+    if (stretchGripDragState && stretchGripDragState.pointerId === event.pointerId) {
+      const unit = timelineUnit();
+      const rawNext = Math.max(1, Math.min(120, Math.round(stretchGripDragState.startExposure + (event.clientX - stretchGripDragState.startX) / unit)));
+      if (rawNext !== stretchGripDragState.lastApplied) {
+        const applied = applySingleFrameExposure(stretchGripDragState.index, rawNext, false);
+        stretchGripDragState.lastApplied = applied;
+      }
+      return;
+    }
     if (clipResizeState) {
       const clip = clips.find((item) => item.id === clipResizeState.id);
       if (!clip) return;
@@ -3196,6 +3654,12 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     }
   });
   window.addEventListener('pointerup', (event) => {
+    if (stretchGripDragState && stretchGripDragState.pointerId === event.pointerId) {
+      stretchGripDragState = null;
+      syncFrameData();
+      persist();
+      return;
+    }
     if (clipResizeState) {
       const clip = clips.find((item) => item.id === clipResizeState.id);
       const duration = Math.max(1, Math.min(clipFrameBudget(clip),
@@ -3218,6 +3682,10 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     }
   });
   window.addEventListener('pointercancel', () => {
+    if (stretchGripDragState) {
+      stretchGripDragState = null;
+      syncFrameData();
+    }
     if (!clipResizeState && !clipMoveState) return;
     clipResizeState = null;
     clipMoveState = null;
@@ -3244,6 +3712,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       const width = image.width * scale;
       const height = image.height * scale;
       frames[current].getContext('2d').drawImage(image, (W - width) / 2, (H - height) / 2, width, height);
+      invalidateFrameCache(frames[current]);
       URL.revokeObjectURL(url);
       drawMain();
       syncFrameData();
@@ -3291,7 +3760,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     });
     drawFrameTransformOverlay();
     if (timelineMode === 'clips') {
-      playhead.style.left = `${frameNumber * timelineUnit() + timelineUnit() / 2}px`;
+      setPlayheadPosition(frameNumber, 'clips');
+      $('#frameStatus').textContent = `${formatTimelineSeconds(frameNumber)} / ${formatTimelineSeconds(timelineEndFrame())} · ${clips.length} clips`;
+      if (activeClip()?.type === 'motion' && !isPlaying) renderMotionKeyframeBar(activeClip());
       if (isPlaying) syncAudioToFrame(frameNumber);
     }
   }
@@ -3430,13 +3901,14 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const exposure = layer ? getSublayerDurations(selected, layer)[current] || 1 : 1;
     $('#frameStatus').textContent = `${layer ? `${layer.name} · ` : ''}Fotograma ${current + 1} de ${frames.length} · ${exposure}f`;
     framesRow.querySelectorAll('.frame-cell').forEach((cell, index) => cell.classList.toggle('selected', index === current));
-    playhead.style.left = `${framePlaybackCursor * timelineUnit() + timelineUnit() / 2}px`;
+    setPlayheadPosition(framePlaybackCursor, 'frames');
     updateFrameEditorControls();
     if (!$('#sublayersModal').hidden) renderKeyframeEditor();
   }
   function playbackTick() {
     if (timelineMode === 'clips') {
-      globalPlaybackFrame = (globalPlaybackFrame + 1) % timelineLength();
+      const length = timelineLength();
+      globalPlaybackFrame = globalPlaybackFrame + 1 >= length ? 0 : globalPlaybackFrame + 1;
       renderComposition(globalPlaybackFrame, false);
       return;
     }
@@ -3639,9 +4111,10 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     updateActiveRecord();
     return {
       format: 'lig-animation-project', version: 1, id: activeProjectId, name: projectName,
-      width: W, height: H, fps, current, fillTolerance, activeClipId, activeSublayerId, stretchFrameEnabled,
+      width: W, height: H, fps, current, fillTolerance, activeClipId, activeSublayerId, stretchFrameEnabled: true,
       brush: { size, opacity, smoothing, tip: brushTip, color }, frames: frames.map(frameData),
       clips: clips.map(cloneClipRecord),
+      resourceGroups: cloneResourceGroups(resourceGroups),
     };
   }
   $('#saveProjectBtn').addEventListener('click', async () => {
@@ -3760,7 +4233,6 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   $('#openProjectsBtn').addEventListener('click', openProjects);
   $('#projectSettingsBtn').addEventListener('click', () => {
     $('#settingsProjectName').textContent = projectName;
-    $('#stretchFrameSettingToggle').checked = stretchFrameEnabled;
     $('#projectSettingsModal').hidden = false;
   });
   $('#closeProjectSettings').addEventListener('click', () => { $('#projectSettingsModal').hidden = true; });
@@ -3792,8 +4264,8 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     projectName = record.name || 'Sin título';
     fps = Number(record.fps) || 12;
     fillTolerance = Number.isFinite(Number(record.fillTolerance)) ? Math.max(0, Math.min(100, Number(record.fillTolerance))) : 18;
-    stretchFrameEnabled = record.stretchFrameEnabled === true;
-    $('#stretchFrameSettingToggle').checked = stretchFrameEnabled;
+    stretchFrameEnabled = true;
+    activeStretchBarFrame = null;
     selectedStretchFrames.clear();
     frames = incoming.length ? incoming : [blankFrame()];
     current = Math.max(0, Math.min(Number(record.current) || 0, frames.length - 1));
@@ -3933,8 +4405,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
         brush: { ...defaultBrushSettings(), ...(data.brush || {}) },
         frames: data.frames, clips: Array.isArray(data.clips) ? data.clips : undefined,
         activeClipId: data.activeClipId, activeSublayerId: data.activeSublayerId,
-        stretchFrameEnabled: data.stretchFrameEnabled === true, fillTolerance: data.fillTolerance, updatedAt: Date.now(),
+        stretchFrameEnabled: true, fillTolerance: data.fillTolerance, updatedAt: Date.now(),
       };
+      if (Array.isArray(data.resourceGroups)) mergeImportedResources(data.resourceGroups);
       projects.push(imported);
       await activateProject(imported.id);
       renderProjectList();
@@ -3978,10 +4451,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       redoStack = [];
       return notify('El historial se reinició al cambiar de clip o subcapa');
     }
-    to.push(captureHistoryState());
+    to.push(captureHistoryState(true));
     from.pop();
     frames = state.frames;
     current = Math.max(0, Math.min(Number(state.current) || 0, frames.length - 1));
+    invalidateFrameCache(frames[current]);
     framePlaybackCursor = Number.isFinite(Number(state.framePlaybackCursor)) ? Number(state.framePlaybackCursor) : current;
     globalPlaybackFrame = Number.isFinite(Number(state.globalPlaybackFrame)) ? Number(state.globalPlaybackFrame) : globalPlaybackFrame;
     selectedStretchFrames = new Set(state.selectedStretchFrames || []);
@@ -4007,6 +4481,302 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   $('#undoBtn').addEventListener('click', () => applyHistory(undoStack, redoStack));
   $('#redoBtn').addEventListener('click', () => applyHistory(redoStack, undoStack));
 
+  function defaultResourceGroups() {
+    return [
+      { id: 'grp-bocas', name: 'Bocas', items: [] },
+      { id: 'grp-ojos', name: 'Ojos', items: [] },
+      { id: 'grp-general', name: 'General', items: [] },
+    ];
+  }
+  function cloneResourceGroups(groups = []) {
+    return (Array.isArray(groups) ? groups : []).map((group) => ({
+      id: group.id,
+      name: group.name,
+      items: (Array.isArray(group.items) ? group.items : []).map((item) => ({ ...item })),
+    }));
+  }
+  function normalizeResourceGroups(input) {
+    if (!Array.isArray(input) || !input.length) return defaultResourceGroups();
+    const cleaned = input
+      .filter((group) => group && typeof group.name === 'string' && group.name.trim())
+      .map((group) => ({
+        id: typeof group.id === 'string' && group.id ? group.id : createId(),
+        name: group.name.trim().slice(0, 32),
+        items: (Array.isArray(group.items) ? group.items : [])
+          .filter((item) => item && typeof item.dataUrl === 'string' && item.dataUrl.startsWith('data:image/'))
+          .map((item) => ({
+            id: typeof item.id === 'string' && item.id ? item.id : createId(),
+            name: typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 40) : 'Símbolo',
+            dataUrl: item.dataUrl,
+            createdAt: Number(item.createdAt) || Date.now(),
+          })),
+      }));
+    return cleaned.length ? cleaned : defaultResourceGroups();
+  }
+  function mergeImportedResources(importedGroups) {
+    const normalized = normalizeResourceGroups(importedGroups);
+    normalized.forEach((group) => {
+      if (!group.items.length) return;
+      let target = resourceGroups.find((g) => g.name.toLowerCase() === group.name.toLowerCase());
+      if (!target) {
+        target = { id: createId(), name: group.name, items: [] };
+        resourceGroups.push(target);
+      }
+      const existingData = new Set(target.items.map((item) => item.dataUrl));
+      group.items.forEach((item) => {
+        if (!existingData.has(item.dataUrl)) target.items.push({ ...item, id: createId() });
+      });
+    });
+  }
+  function canvasHasInk(canvas) {
+    if (!canvas) return false;
+    const pixels = canvas.getContext('2d').getImageData(0, 0, W, H).data;
+    for (let i = 3; i < pixels.length; i += 4) {
+      if (pixels[i] > 0) return true;
+    }
+    return false;
+  }
+  function renderResourcesModal() {
+    const select = $('#resourceGroupSelect');
+    const tabs = $('#resourceGroupTabs');
+    const grid = $('#resourcesGrid');
+    if (!select || !tabs || !grid) return;
+    if (!resourceGroups.length) resourceGroups = defaultResourceGroups();
+    if (activeResourceGroupId !== 'all' && !resourceGroups.some((g) => g.id === activeResourceGroupId)) {
+      activeResourceGroupId = 'all';
+    }
+    const previousSelection = select.value;
+    select.replaceChildren();
+    resourceGroups.forEach((group) => {
+      const opt = document.createElement('option');
+      opt.value = group.id;
+      opt.textContent = group.name;
+      select.appendChild(opt);
+    });
+    if (previousSelection && resourceGroups.some((g) => g.id === previousSelection)) {
+      select.value = previousSelection;
+    } else if (activeResourceGroupId !== 'all') {
+      select.value = activeResourceGroupId;
+    }
+
+    tabs.replaceChildren();
+    const totalCount = resourceGroups.reduce((sum, g) => sum + g.items.length, 0);
+    const allChip = document.createElement('button');
+    allChip.type = 'button';
+    allChip.className = `resource-group-chip${activeResourceGroupId === 'all' ? ' active' : ''}`;
+    allChip.dataset.groupTab = 'all';
+    allChip.innerHTML = `<span>Todos</span><small>${totalCount}</small>`;
+    tabs.appendChild(allChip);
+
+    resourceGroups.forEach((group) => {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = `resource-group-chip${activeResourceGroupId === group.id ? ' active' : ''}`;
+      chip.dataset.groupTab = group.id;
+      const label = document.createElement('span');
+      label.textContent = group.name;
+      const count = document.createElement('small');
+      count.textContent = String(group.items.length);
+      chip.append(label, count);
+      if (resourceGroups.length > 1) {
+        const delBtn = document.createElement('span');
+        delBtn.className = 'resource-group-delete';
+        delBtn.dataset.deleteGroup = group.id;
+        delBtn.title = `Eliminar grupo ${group.name}`;
+        delBtn.textContent = '×';
+        chip.appendChild(delBtn);
+      }
+      tabs.appendChild(chip);
+    });
+
+    grid.replaceChildren();
+    const entries = activeResourceGroupId === 'all'
+      ? resourceGroups.flatMap((g) => g.items.map((item) => ({ group: g, item })))
+      : (resourceGroups.find((g) => g.id === activeResourceGroupId)?.items || [])
+        .map((item) => ({ group: resourceGroups.find((g) => g.id === activeResourceGroupId), item }));
+
+    if (!entries.length) {
+      const empty = document.createElement('div');
+      empty.className = 'resources-empty';
+      empty.textContent = 'Este grupo aún no tiene símbolos. Dibuja algo en una capa (ej. una boca o un ojo) y pulsa "Guardar capa".';
+      grid.appendChild(empty);
+      return;
+    }
+    entries.forEach(({ group, item }) => {
+      const card = document.createElement('article');
+      card.className = 'resource-card';
+      const thumbBtn = document.createElement('button');
+      thumbBtn.type = 'button';
+      thumbBtn.className = 'resource-thumb-btn';
+      thumbBtn.dataset.insertResource = item.id;
+      thumbBtn.dataset.resourceGroup = group.id;
+      thumbBtn.title = `Insertar "${item.name}" en el fotograma actual`;
+      const img = document.createElement('img');
+      img.src = item.dataUrl;
+      img.alt = item.name;
+      thumbBtn.appendChild(img);
+
+      const foot = document.createElement('div');
+      foot.className = 'resource-card-foot';
+      const meta = document.createElement('div');
+      meta.className = 'resource-card-meta';
+      const title = document.createElement('strong');
+      title.textContent = item.name;
+      const sub = document.createElement('small');
+      sub.textContent = group.name;
+      meta.append(title, sub);
+      const actions = document.createElement('div');
+      actions.className = 'resource-card-actions';
+      const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.dataset.renameResource = item.id;
+      renameBtn.dataset.resourceGroup = group.id;
+      renameBtn.title = 'Renombrar símbolo';
+      renameBtn.textContent = '✎';
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'delete-resource';
+      delBtn.dataset.deleteResource = item.id;
+      delBtn.dataset.resourceGroup = group.id;
+      delBtn.title = 'Eliminar símbolo';
+      delBtn.textContent = '×';
+      actions.append(renameBtn, delBtn);
+      foot.append(meta, actions);
+      card.append(thumbBtn, foot);
+      grid.appendChild(card);
+    });
+  }
+  function openResourcesModal() {
+    if (isPlaying) stopPlayback();
+    renderResourcesModal();
+    $('#resourcesModal').hidden = false;
+  }
+  async function insertResourceIntoCurrentFrame(groupId, itemId) {
+    const group = resourceGroups.find((g) => g.id === groupId);
+    const item = group?.items.find((entry) => entry.id === itemId);
+    if (!item) return;
+    if (!isEditableClip(activeClip())) {
+      const firstAnim = clips.find((c) => isEditableClip(c));
+      if (!firstAnim) return notify('Abre un clip de animación para insertar un recurso');
+      await selectClip(firstAnim.id);
+    } else if (timelineMode === 'clips') {
+      await selectClip(activeClip().id);
+    }
+    const image = await waitForImage(item.dataUrl);
+    if (!image) return notify('No se pudo cargar el símbolo');
+    pushHistory();
+    const frameCtx = frames[current].getContext('2d');
+    if ($('#resourceReplaceToggle')?.checked) frameCtx.clearRect(0, 0, W, H);
+    frameCtx.drawImage(image, 0, 0, W, H);
+    invalidateFrameCache(frames[current]);
+    drawMain();
+    syncFrameData();
+    persist();
+    if ($('#resourceCloseToggle')?.checked) $('#resourcesModal').hidden = true;
+    notify(`Símbolo "${item.name}" insertado`);
+  }
+  $('#resourcesTool').addEventListener('click', openResourcesModal);
+  $('#closeResources').addEventListener('click', () => { $('#resourcesModal').hidden = true; });
+  $('#resourcesModal').addEventListener('click', (event) => {
+    if (event.target.id === 'resourcesModal') event.currentTarget.hidden = true;
+  });
+  $('#toggleNewResourceGroupBtn').addEventListener('click', () => {
+    const row = $('#newResourceGroupRow');
+    row.hidden = !row.hidden;
+    if (!row.hidden) {
+      $('#newResourceGroupInput').value = '';
+      $('#newResourceGroupInput').focus();
+    }
+  });
+  $('#cancelNewResourceGroupBtn').addEventListener('click', () => {
+    $('#newResourceGroupRow').hidden = true;
+  });
+  $('#createResourceGroupBtn').addEventListener('click', () => {
+    const name = $('#newResourceGroupInput').value.trim();
+    if (!name) return notify('Escribe un nombre para el grupo');
+    const group = { id: createId(), name: name.slice(0, 32), items: [] };
+    resourceGroups.push(group);
+    activeResourceGroupId = group.id;
+    $('#newResourceGroupRow').hidden = true;
+    renderResourcesModal();
+    $('#resourceGroupSelect').value = group.id;
+    persist();
+    notify(`Grupo "${group.name}" creado`);
+  });
+  $('#saveCurrentAsResourceBtn').addEventListener('click', () => {
+    let sourceCanvas = frames[current];
+    if (!isEditableClip(activeClip()) || !sourceCanvas) {
+      return notify('Selecciona una capa de animación o referencia con un dibujo');
+    }
+    if (!canvasHasInk(sourceCanvas)) {
+      return notify('Dibuja algo en la capa actual antes de guardar un recurso');
+    }
+    const groupId = $('#resourceGroupSelect').value || resourceGroups[0]?.id;
+    let group = resourceGroups.find((g) => g.id === groupId);
+    if (!group) {
+      group = defaultResourceGroups()[0];
+      resourceGroups.push(group);
+    }
+    const rawName = $('#resourceNameInput').value.trim();
+    const symbolName = rawName || `${group.name} ${group.items.length + 1}`;
+    const dataUrl = frameData(sourceCanvas);
+    group.items.unshift({ id: createId(), name: symbolName.slice(0, 40), dataUrl, createdAt: Date.now() });
+    $('#resourceNameInput').value = '';
+    activeResourceGroupId = group.id;
+    renderResourcesModal();
+    persist();
+    notify(`Símbolo "${symbolName}" guardado en ${group.name}`);
+  });
+  $('#resourceGroupTabs').addEventListener('click', (event) => {
+    const delGroup = event.target.closest('[data-delete-group]');
+    if (delGroup) {
+      event.stopPropagation();
+      if (resourceGroups.length <= 1) return notify('Debe quedar al menos un grupo');
+      const id = delGroup.dataset.deleteGroup;
+      const target = resourceGroups.find((g) => g.id === id);
+      if (!target) return;
+      if (target.items.length && !confirm(`¿Eliminar el grupo "${target.name}" y sus ${target.items.length} símbolos?`)) return;
+      resourceGroups = resourceGroups.filter((g) => g.id !== id);
+      if (activeResourceGroupId === id) activeResourceGroupId = 'all';
+      renderResourcesModal();
+      persist();
+      notify(`Grupo "${target.name}" eliminado`);
+      return;
+    }
+    const tab = event.target.closest('[data-group-tab]');
+    if (!tab) return;
+    activeResourceGroupId = tab.dataset.groupTab;
+    renderResourcesModal();
+  });
+  $('#resourcesGrid').addEventListener('click', (event) => {
+    const insertBtn = event.target.closest('[data-insert-resource]');
+    if (insertBtn) {
+      insertResourceIntoCurrentFrame(insertBtn.dataset.resourceGroup, insertBtn.dataset.insertResource);
+      return;
+    }
+    const renameBtn = event.target.closest('[data-rename-resource]');
+    if (renameBtn) {
+      const group = resourceGroups.find((g) => g.id === renameBtn.dataset.resourceGroup);
+      const item = group?.items.find((entry) => entry.id === renameBtn.dataset.renameResource);
+      if (!item) return;
+      const nextName = prompt('Nuevo nombre del símbolo', item.name);
+      if (!nextName || !nextName.trim()) return;
+      item.name = nextName.trim().slice(0, 40);
+      renderResourcesModal();
+      persist();
+      return;
+    }
+    const delBtn = event.target.closest('[data-delete-resource]');
+    if (delBtn) {
+      const group = resourceGroups.find((g) => g.id === delBtn.dataset.resourceGroup);
+      if (!group) return;
+      group.items = group.items.filter((entry) => entry.id !== delBtn.dataset.deleteResource);
+      renderResourcesModal();
+      persist();
+      notify('Símbolo eliminado');
+    }
+  });
+
   function notify(message) {
     const element = $('#toast');
     element.textContent = message;
@@ -4027,8 +4797,13 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       $('#clipTypeMenu').hidden = true;
       $('#motionEditorModal').hidden = true;
       $('#stretchFrameModal').hidden = true;
+      $('#resourcesModal').hidden = true;
       $('#shapeMenu').hidden = true;
       $('#exportMenu').hidden = true;
+      if (activeStretchBarFrame !== null) {
+        activeStretchBarFrame = null;
+        syncFrameData();
+      }
       if (!$('#colorModal').hidden) closeColorPicker(true);
     }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
@@ -4213,6 +4988,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   }
   async function init() {
     const stored = await readProjectLibrary();
+    resourceGroups = normalizeResourceGroups(stored?.resourceGroups);
     if (stored && Array.isArray(stored.projects) && stored.projects.length) {
       projects = stored.projects.map(normalizeProjectRecord);
       activeProjectId = projects.some((project) => project.id === stored.activeProjectId)
@@ -4238,8 +5014,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     projectName = record.name;
     fps = Number(record.fps) || 12;
     fillTolerance = Number.isFinite(Number(record.fillTolerance)) ? Math.max(0, Math.min(100, Number(record.fillTolerance))) : 18;
-    stretchFrameEnabled = record.stretchFrameEnabled === true;
-    $('#stretchFrameSettingToggle').checked = stretchFrameEnabled;
+    stretchFrameEnabled = true;
     applyProjectBrush(record.brush);
     try {
       const savedRecents = JSON.parse(localStorage.getItem('lig-color-recents') || '[]');
@@ -4276,6 +5051,26 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     renderClips();
     persist();
     openProjects();
+  }
+
+  let resizeSyncRaf = 0;
+  function handleViewportResize() {
+    cancelAnimationFrame(resizeSyncRaf);
+    resizeSyncRaf = requestAnimationFrame(() => {
+      applyCameraView();
+      if (timelineMode === 'clips') {
+        renderComposition(globalPlaybackFrame);
+        renderClips();
+      } else {
+        drawMain();
+        syncFrameData();
+      }
+    });
+  }
+  window.addEventListener('resize', handleViewportResize);
+  window.addEventListener('orientationchange', handleViewportResize);
+  if (typeof ResizeObserver === 'function' && $('#stageWrap')) {
+    new ResizeObserver(handleViewportResize).observe($('#stageWrap'));
   }
 
   init();
