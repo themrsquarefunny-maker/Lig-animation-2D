@@ -3745,6 +3745,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     octx.clearRect(0, 0, W, H);
     sbctx.clearRect(0, 0, W, H);
     sactx.clearRect(0, 0, W, H);
+    pctx.clearRect(0, 0, W, H);
     art.style.transform = '';
     preview.style.transform = '';
     art.style.opacity = '';
