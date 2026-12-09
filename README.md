@@ -32,6 +32,12 @@ cd android
 
 El APK quedará en `android/app/build/outputs/apk/debug/app-debug.apk`.
 
+## Funciones de la alpha 6
+
+- Los clips de animación y Referencia admiten subcapas de dibujo independientes: cada subcapa conserva sus fotogramas, opacidad, visibilidad y orden; puedes añadir, seleccionar, reordenar, renombrar y eliminar capas sin crear clips separados.
+- Las referencias se pueden crear vacías para dibujar una guía o importar desde una imagen. Siguen mostrándose translúcidas y se excluyen de la exportación PNG.
+- Keyframes es una función beta opcional por proyecto. Al activarla en Opciones, permite animar la posición, escala y rotación de cada subcapa con interpolación entre claves; permanece desactivada por defecto.
+
 ## Funciones de la alpha 5
 
 - La línea de tiempo ahora tiene un editor de composición con clips movibles, capas y superposición; al elegir una animación se abre su editor de fotogramas.
