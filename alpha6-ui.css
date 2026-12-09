@@ -1,0 +1,89 @@
+/* Alpha 6 · per-clip drawing sublayers and optional transform keyframes */
+#backgroundCanvas{z-index:0}
+#referenceCanvas{z-index:1}
+#onionCanvas{z-index:2}
+#sublayerBelowCanvas{z-index:3}
+#artCanvas{z-index:4;transform-origin:50% 50%}
+#sublayerAboveCanvas{z-index:5}
+#previewCanvas{z-index:6;transform-origin:50% 50%}
+#canvasGrid{z-index:7}
+.video-beta-overlay{z-index:8}
+.frame-cell.keyframe:before{content:'◆';position:absolute;top:2px;left:4px;z-index:2;color:#aaaaf1;font:7px var(--mono);line-height:1}
+.frame-cell.keyframe.selected:before{color:#f4b9ff}
+
+.sublayers-modal{width:min(620px,calc(100% - 28px));max-height:calc(100dvh - 28px);display:flex;flex-direction:column;overflow:auto;overscroll-behavior:contain;padding:20px 22px;border:1px solid #393a42;border-radius:13px;background:#1b1c22;box-shadow:0 20px 80px #0009}
+.sublayers-modal .modal-header{margin-bottom:12px}
+.sublayers-modal .modal-header h2{font-size:21px}
+.sublayers-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:11px;color:#92939d;font:9px var(--mono)}
+.sublayers-toolbar .button{padding:8px 11px;font-size:10px;white-space:nowrap}
+.sublayers-list{display:flex;flex-direction:column;gap:7px;min-height:70px;max-height:min(36vh,310px);overflow:auto;padding:1px 2px 5px}
+.sublayer-card{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:7px 10px;padding:9px;border:1px solid #34353e;border-radius:8px;background:#222329}
+.sublayer-card.selected{border-color:#e88066;background:#302522}
+.sublayer-card.hidden-layer{opacity:.65}
+.sublayer-select{display:flex;min-width:0;flex-direction:column;gap:4px;padding:3px;border:0;background:transparent;color:#e6e5e9;text-align:left;cursor:pointer}
+.sublayer-select strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;font-weight:600}
+.sublayer-select small{color:#888993;font:8px var(--mono)}
+.sublayer-actions{display:flex;align-items:center;gap:2px}
+.sublayer-actions button{width:27px;height:27px;border:0;border-radius:5px;background:transparent;color:#9b9ca5;font-size:12px;cursor:pointer}
+.sublayer-actions button:hover:not(:disabled){background:#393a43;color:#fff}
+.sublayer-actions button:disabled{opacity:.28;cursor:default}
+.sublayer-actions button[data-sublayer-action="delete"]:hover:not(:disabled){background:#492c2b;color:#f59381}
+.sublayer-opacity{grid-column:1/-1;display:grid;grid-template-columns:54px minmax(80px,1fr) 36px;align-items:center;gap:9px;color:#92939d;font-size:8px}
+.sublayer-opacity input{width:100%;margin:0}
+.sublayer-opacity b{text-align:right;color:#d3d2d8;font:8px var(--mono)}
+.sublayers-modal>.modal-note{margin:10px 0 0;padding-top:9px;border-top:1px solid #303139}
+.keyframe-editor{margin-top:12px;padding:12px;border:1px solid #3d3d55;border-radius:8px;background:linear-gradient(135deg,#242431,#222329)}
+.keyframe-editor[hidden]{display:none}
+.keyframe-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px}
+.keyframe-heading>div{display:flex;flex-direction:column;gap:4px}
+.keyframe-heading strong{color:#e2e1ed;font-size:10px}
+.keyframe-heading small{color:#898a99;font-size:8px;line-height:1.45}
+.keyframe-heading>span{padding:3px 5px;border-radius:4px;background:#313148;color:#bebff0;font:7px var(--mono);white-space:nowrap}
+.keyframe-controls{display:grid;grid-template-columns:1fr 1fr;gap:9px 13px}
+.keyframe-controls label{display:flex;flex-direction:column;gap:5px;color:#a7a7b2;font-size:8px}
+.keyframe-controls label>span{display:flex;justify-content:space-between;gap:6px}
+.keyframe-controls b{color:#d7d6e3;font:8px var(--mono)}
+.keyframe-controls input{width:100%;margin:0;accent-color:#a8aaf0}
+.keyframe-actions{display:flex;justify-content:flex-end;gap:7px;margin-top:11px}
+.keyframe-actions .button{padding:7px 9px;font-size:9px}
+.keyframe-toggle{font-size:16px;color:#b9b9f1}
+.keyframe-toggle.selected{background:#303047;color:#d1d1ff;box-shadow:inset 0 0 0 1px #7678bd}
+.sublayers-toggle.selected{background:#302724;color:#f68a71}
+
+.beta-setting{display:flex;align-items:center;gap:11px;padding:11px 9px;margin:0 0 8px;border:1px solid #38394a;border-radius:8px;background:#22232b;cursor:pointer}
+.beta-setting>input{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+.beta-setting-copy{display:flex;flex:1;flex-direction:column;gap:4px}
+.beta-setting-copy strong{color:#e1e0e7;font-size:10px}
+.beta-setting-copy em{margin-left:4px;padding:2px 4px;border-radius:3px;background:#303149;color:#b4b5ed;font:7px var(--mono);font-style:normal}
+.beta-setting-copy small{color:#878893;font-size:8px;line-height:1.4}
+.beta-switch{position:relative;width:34px;height:19px;flex-shrink:0;border:1px solid #484953;border-radius:20px;background:#303139;transition:background .15s,border-color .15s}
+.beta-switch:after{content:'';position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#a4a5ad;transition:transform .15s,background .15s}
+.beta-setting>input:checked~.beta-switch{border-color:#7779bd;background:#414266}
+.beta-setting>input:checked~.beta-switch:after{transform:translateX(15px);background:#d5d5ff}
+.beta-setting:focus-within{outline:2px solid #898bd066;outline-offset:2px}
+
+.clip-type-menu{max-height:min(65vh,420px);overflow:auto}
+.layer-copy strong{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+@media(max-width:760px){
+  .sublayers-modal{padding:17px 15px}
+  .sublayer-actions button{width:25px;height:26px}
+  .keyframe-controls{gap:8px 10px}
+}
+@media(max-width:430px){
+  .sublayers-modal{padding:15px}
+  .sublayers-modal .modal-header h2{font-size:18px}
+  .sublayers-toolbar .button{padding:7px 8px;font-size:9px}
+  .sublayer-card{gap:6px;padding:7px}
+  .sublayer-actions button{width:22px;height:24px;font-size:11px}
+  .keyframe-controls{grid-template-columns:1fr}
+  .keyframe-actions{justify-content:space-between}
+  .keyframe-actions .button{padding:7px 6px;font-size:8px}
+}
+@media(orientation:landscape) and (max-height:600px){
+  .sublayers-modal{max-height:calc(100dvh - 18px);padding:14px 18px}
+  .sublayers-modal .modal-header{margin-bottom:8px}
+  .sublayers-list{max-height:28vh;gap:4px}
+  .sublayer-card{padding:6px}
+  .sublayers-modal>.modal-note{margin-top:6px;padding-top:6px}
+}
