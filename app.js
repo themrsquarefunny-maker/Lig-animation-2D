@@ -40,6 +40,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   let activeSublayerId = '';
   let stretchFrameEnabled = true;
   let activeStretchBarFrame = null;
+  let inlineStretchHistoryKey = '';
   let stretchGripDragState = null;
   let lastFrameTap = { index: -1, time: 0 };
   let lastClipTap = { id: '', time: 0 };
@@ -1017,6 +1018,17 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     return source.map((frame, index) => (onlyIndex < 0 || index === onlyIndex ? cloneSingleCanvas(frame) : frame));
   }
 
+  function frameIsInHistory(frame) {
+    return undoStack.some((state) => state.frames.includes(frame))
+      || redoStack.some((state) => state.frames.includes(frame));
+  }
+
+  function ensureFrameWritable(index) {
+    const frame = frames[index];
+    if (frame && frameIsInHistory(frame)) frames[index] = cloneSingleCanvas(frame);
+    return frames[index];
+  }
+
   function captureHistoryState(cloneAll = false) {
     const clip = activeClip();
     const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
@@ -1045,6 +1057,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     redoStack = [];
     selectedStretchFrames.clear();
     activeStretchBarFrame = null;
+    inlineStretchHistoryKey = '';
   }
 
   function timelineEndFrame() {
@@ -1063,7 +1076,10 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   function setTimelineMode(mode) {
     if (timelineMode !== mode && isPlaying) stopPlayback();
     timelineMode = mode === 'frames' ? 'frames' : 'clips';
-    if (timelineMode === 'clips') activeStretchBarFrame = null;
+    if (timelineMode === 'clips') {
+      activeStretchBarFrame = null;
+      inlineStretchHistoryKey = '';
+    }
     $('#clipsTrack').hidden = timelineMode !== 'clips';
     $('#framesRow').hidden = timelineMode === 'clips';
     $('#clipViewBackBtn').hidden = timelineMode !== 'frames';
@@ -1975,25 +1991,47 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     persist();
   }
 
-  function applySingleFrameExposure(index, nextExposure, recordHistory = true) {
+  function singleFrameExposureChange(index, nextExposure) {
     const clip = activeClip();
     const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
-    if (!layer) return 1;
+    if (!layer) return null;
     const durations = getSublayerDurations(clip, layer);
-    if (index < 0 || index >= durations.length) return 1;
+    if (index < 0 || index >= durations.length) return null;
+    const current = durations[index] || 1;
     const untouchedDuration = durations.reduce((sum, duration, i) => sum + (i === index ? 0 : duration), 0);
     const maxExposure = Math.max(1, Math.min(120, clipFrameBudget(clip) - untouchedDuration));
     const applied = Math.max(1, Math.min(maxExposure, Math.round(nextExposure)));
+    return { clip, layer, durations, current, applied };
+  }
+
+  function applySingleFrameExposure(index, nextExposure, recordHistory = true) {
+    const change = singleFrameExposureChange(index, nextExposure);
+    if (!change) return 1;
+    if (change.applied === change.current) return change.applied;
     if (recordHistory) pushHistory();
-    durations[index] = applied;
-    setSublayerDurations(clip, layer, durations);
-    clip.duration = clipTimelineDuration(clip);
+    change.durations[index] = change.applied;
+    setSublayerDurations(change.clip, change.layer, change.durations);
+    change.clip.duration = clipTimelineDuration(change.clip);
     syncFramePlaybackPosition();
     drawMain();
     syncFrameData();
     renderClips();
     persist();
-    return applied;
+    return change.applied;
+  }
+
+  function applyInlineStretchExposure(nextExposure, finish = false) {
+    const index = activeStretchBarFrame;
+    if (index === null) return;
+    const change = singleFrameExposureChange(index, nextExposure);
+    if (!change) return;
+    const historyKey = `${change.clip.id}:${change.layer.id}:${index}`;
+    if (change.applied !== change.current && inlineStretchHistoryKey !== historyKey) {
+      pushHistory();
+      inlineStretchHistoryKey = historyKey;
+    }
+    applySingleFrameExposure(index, change.applied, false);
+    if (finish) inlineStretchHistoryKey = '';
   }
 
   function renderInlineStretchBar() {
@@ -2063,6 +2101,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
             startX: event.clientX,
             startExposure: exposure,
             lastApplied: exposure,
+            historyRecorded: false,
             pointerId: event.pointerId,
           };
         });
@@ -2609,10 +2648,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   }
 
   function commitCanvasToCurrentFrame() {
-    const frameContext = frames[current].getContext('2d');
+    const frame = ensureFrameWritable(current);
+    const frameContext = frame.getContext('2d');
     frameContext.clearRect(0, 0, W, H);
     frameContext.drawImage(art, 0, 0);
-    invalidateFrameCache(frames[current]);
+    invalidateFrameCache(frame);
   }
 
   function showGestureHud(message, timeout = 0) {
@@ -3378,12 +3418,10 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   $('#keyframeDeleteBtn').addEventListener('click', deleteCurrentKeyframe);
   $('#stretchFrameBtn').addEventListener('click', openStretchFrameEditor);
   $('#inlineStretchRange').addEventListener('input', (event) => {
-    if (activeStretchBarFrame === null) return;
-    applySingleFrameExposure(activeStretchBarFrame, Number(event.target.value) || 1, false);
+    applyInlineStretchExposure(Number(event.target.value) || 1);
   });
   $('#inlineStretchRange').addEventListener('change', (event) => {
-    if (activeStretchBarFrame === null) return;
-    applySingleFrameExposure(activeStretchBarFrame, Number(event.target.value) || 1, true);
+    applyInlineStretchExposure(Number(event.target.value) || 1, true);
   });
   $('#inlineStretchMinus').addEventListener('click', () => {
     if (activeStretchBarFrame === null) return;
@@ -3615,6 +3653,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       const unit = timelineUnit();
       const rawNext = Math.max(1, Math.min(120, Math.round(stretchGripDragState.startExposure + (event.clientX - stretchGripDragState.startX) / unit)));
       if (rawNext !== stretchGripDragState.lastApplied) {
+        const change = singleFrameExposureChange(stretchGripDragState.index, rawNext);
+        if (change && change.applied !== change.current && !stretchGripDragState.historyRecorded) {
+          pushHistory();
+          stretchGripDragState.historyRecorded = true;
+        }
         const applied = applySingleFrameExposure(stretchGripDragState.index, rawNext, false);
         stretchGripDragState.lastApplied = applied;
       }
@@ -3711,8 +3754,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       const scale = Math.min(1, (W * 0.82) / image.width, (H * 0.82) / image.height);
       const width = image.width * scale;
       const height = image.height * scale;
-      frames[current].getContext('2d').drawImage(image, (W - width) / 2, (H - height) / 2, width, height);
-      invalidateFrameCache(frames[current]);
+      const frame = ensureFrameWritable(current);
+      frame.getContext('2d').drawImage(image, (W - width) / 2, (H - height) / 2, width, height);
+      invalidateFrameCache(frame);
       URL.revokeObjectURL(url);
       drawMain();
       syncFrameData();
@@ -4323,9 +4367,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const source = projects.find((project) => project.id === id);
     if (!source) return;
     const sublayerIdMaps = new Map();
+    const clipIdMaps = new Map();
     const copiedClips = (source.clips || []).map((clip) => {
       const copied = cloneClipRecord(clip);
       copied.id = createId();
+      clipIdMaps.set(clip.id, copied.id);
       if (Array.isArray(copied.sublayers)) {
         const ids = new Map(copied.sublayers.map((layer) => [layer.id, createId()]));
         sublayerIdMaps.set(clip.id, ids);
@@ -4334,6 +4380,16 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
         copied.activeSublayerId = ids.get(copied.activeSublayerId) || copied.baseSublayerId;
       }
       return copied;
+    });
+    copiedClips.forEach((clip) => {
+      if (clip.type !== 'motion') return;
+      clip.targets = (clip.targets || []).flatMap((target) => {
+        const copiedClipId = clipIdMaps.get(target.clipId);
+        const copiedSublayerId = sublayerIdMaps.get(target.clipId)?.get(target.sublayerId);
+        return copiedClipId && copiedSublayerId
+          ? [{ clipId: copiedClipId, sublayerId: copiedSublayerId }]
+          : [];
+      });
     });
     const activeClipIndex = (source.clips || []).findIndex((clip) => clip.id === source.activeClipId);
     const activeSourceClip = source.clips?.[activeClipIndex];
@@ -4517,7 +4573,6 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   function mergeImportedResources(importedGroups) {
     const normalized = normalizeResourceGroups(importedGroups);
     normalized.forEach((group) => {
-      if (!group.items.length) return;
       let target = resourceGroups.find((g) => g.name.toLowerCase() === group.name.toLowerCase());
       if (!target) {
         target = { id: createId(), name: group.name, items: [] };
@@ -4666,10 +4721,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const image = await waitForImage(item.dataUrl);
     if (!image) return notify('No se pudo cargar el símbolo');
     pushHistory();
-    const frameCtx = frames[current].getContext('2d');
+    const frame = ensureFrameWritable(current);
+    const frameCtx = frame.getContext('2d');
     if ($('#resourceReplaceToggle')?.checked) frameCtx.clearRect(0, 0, W, H);
     frameCtx.drawImage(image, 0, 0, W, H);
-    invalidateFrameCache(frames[current]);
+    invalidateFrameCache(frame);
     drawMain();
     syncFrameData();
     persist();

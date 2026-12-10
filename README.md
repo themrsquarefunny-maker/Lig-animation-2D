@@ -32,12 +32,19 @@ cd android
 
 El APK quedará en `android/app/build/outputs/apk/debug/app-debug.apk`.
 
+## Funciones de la alpha 8
+
+- La biblioteca **Recursos** permite guardar dibujos de una capa como símbolos reutilizables, organizarlos en grupos e insertarlos en otros fotogramas. Los recursos se guardan localmente y viajan dentro del JSON exportado del proyecto.
+- Los clips de movimiento muestran sus keyframes en la línea de tiempo; el rombo y los controles de X, Y, escala y rotación permiten editarlos sin abrir el editor modal. La regla temporal admite scrubbing y saltos al inicio o al final.
+- El ajuste de exposición está disponible directamente en la línea de tiempo: activa un fotograma con doble clic/toque y usa el deslizador o el tirador ↔. La selección múltiple sigue disponible mediante Shift + clic o pulsación prolongada en móvil.
+- El lienzo adapta su tamaño al espacio disponible, incluido el modo horizontal en pantallas pequeñas.
+
 ## Funciones de la alpha 7
 
 - Exportación de la composición como PNG o MP4. El MP4 renderiza la línea de tiempo completa en H.264 y agrega audio MP3 como AAC cuando el navegador admite esos códecs; en Android se abre la hoja del sistema para compartir o guardar. Los clips de referencia y los marcadores beta de video no se incluyen en el render.
 - Herramientas de forma con línea, rectángulo y óvalo; la herramienta **Mover frame** permite arrastrar, escalar y rotar el dibujo con controles en el lienzo (atajo **M**).
 - Clips **Movimiento De keyframes** que agrupan subcapas de animación seleccionadas y animan posición, escala y rotación con interpolación; el grupo se puede mover y recortar desde la composición.
-- **Estirar Frame (Beta)**, desactivado por defecto y activable en Opciones del proyecto: asigna de 1 a 120 fotogramas de exposición a cada dibujo, también en selección múltiple (Shift + clic o pulsación prolongada en móvil). Las duraciones se guardan por subcapa y se limitan a 2400 fotogramas.
+- **Estirar Frame** asigna de 1 a 120 fotogramas de exposición a cada dibujo y permite aplicar la duración a varios fotogramas seleccionados. Las duraciones se guardan por subcapa y se limitan a 2400 fotogramas.
 
 ## Funciones de la alpha 6
 
