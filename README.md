@@ -32,6 +32,12 @@ cd android
 
 El APK quedará en `android/app/build/outputs/apk/debug/app-debug.apk`.
 
+## Funciones de la alpha 9
+
+- El control **FPS** abre un ajuste con flechas de aumento/reducción y límites de 1 a 60 FPS. Al cambiarlo se conservan los tiempos en segundos de clips, audio/vídeo y exposiciones de dibujo; los keyframes de **Movimiento** también se guardan en segundos y mantienen su velocidad de interpolación. Los proyectos anteriores migran sus tiempos usando el FPS guardado.
+- El cabezal de la composición se puede arrastrar entre fotogramas y posicionar escribiendo segundos decimales (por ejemplo, `1,25`). La escala de la regla se adapta al FPS para mantener legible el tiempo.
+- ⚙ en cada clip abre sus ajustes: nombre, inicio, duración y pista; las referencias también permiten ajustar opacidad. Las subcapas se pueden duplicar y bloquear para evitar editar por accidente, además de reordenarlas y ajustar su opacidad.
+
 ## Funciones de la alpha 8
 
 - La biblioteca **Recursos** permite guardar dibujos de una capa como símbolos reutilizables, organizarlos en grupos e insertarlos en otros fotogramas. Los recursos se guardan localmente y viajan dentro del JSON exportado del proyecto.
