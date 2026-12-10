@@ -6,6 +6,8 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
 (() => {
   const W = 1280;
   const H = 720;
+  const MAX_DRAWING_FRAMES = 2400;
+  const MAX_TIMELINE_SECONDS = 200;
   const STORAGE_KEY = 'lig-projects-v1';
   const LEGACY_KEY = 'lig-project';
   const $ = (selector) => document.querySelector(selector);
@@ -44,6 +46,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   let stretchGripDragState = null;
   let lastFrameTap = { index: -1, time: 0 };
   let lastClipTap = { id: '', time: 0 };
+  let editingClipSettingsId = '';
   let rulerScrubActive = false;
   let resourceGroups = [];
   let activeResourceGroupId = 'all';
@@ -90,7 +93,8 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   let previousPoint = null;
   let onionOn = false;
   let isPlaying = false;
-  let playTimer = null;
+  let playTimer = 0;
+  let playbackClock = null;
   let zoom = 1;
   let cameraRotation = 0;
   let panX = 0;
@@ -259,6 +263,13 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const value = Number.parseFloat(getComputedStyle($('#framesViewport')).getPropertyValue('--timeline-unit'));
     return Number.isFinite(value) && value > 0 ? value : 59;
   }
+  function syncTimelineScale() {
+    const viewport = $('#framesViewport');
+    if (!viewport) return;
+    const base = Number(window.innerWidth) <= 760 ? 52 : 59;
+    const unit = timelineMode === 'clips' ? Math.max(8, base * 12 / Math.max(1, fps)) : base;
+    viewport.style.setProperty('--timeline-unit', `${unit.toFixed(3)}px`);
+  }
   function timelinePad() {
     const value = Number.parseFloat(getComputedStyle($('#framesViewport')).getPropertyValue('--timeline-pad'));
     return Number.isFinite(value) && value >= 0 ? value : 10;
@@ -271,12 +282,61 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       ? `${pad + safeCursor * unit}px`
       : `${pad + safeCursor * unit + unit / 2}px`;
   }
-  function formatTimelineSeconds(frameCount) {
+  function normalizeFps(value, fallback = 12) {
+    const numeric = Number(value);
+    return Math.max(1, Math.min(60, Math.round(Number.isFinite(numeric) && numeric > 0 ? numeric : fallback)));
+  }
+  function timelineFrameLimit(rate = fps) {
+    return Math.max(MAX_DRAWING_FRAMES, MAX_TIMELINE_SECONDS * normalizeFps(rate));
+  }
+  function clipStartSeconds(clip, sourceFps = fps) {
+    const saved = Number(clip?.startSeconds);
+    return Number.isFinite(saved) && saved >= 0 ? saved : Math.max(0, Number(clip?.start) || 0) / Math.max(1, sourceFps);
+  }
+  function clipDurationSeconds(clip, sourceFps = fps) {
+    const saved = Number(clip?.durationSeconds);
+    if (Number.isFinite(saved) && saved > 0) return saved;
+    const sourceDuration = Number(clip?.sourceDuration);
+    if (clip?.type === 'audio' && Number.isFinite(sourceDuration) && sourceDuration > 0) return sourceDuration;
+    return Math.max(0.001, Number(clip?.duration) || 1) / Math.max(1, sourceFps);
+  }
+  function syncClipTimeSeconds(clip) {
+    if (!clip) return;
+    clip.startSeconds = Math.max(0, Number(clip.start) || 0) / Math.max(1, fps);
+    clip.durationSeconds = Math.max(0.001, Number(clip.duration) || 1) / Math.max(1, fps);
+  }
+  function formatTimelineSeconds(frameCount, decimals = 2) {
     const seconds = Math.max(0, Number(frameCount) || 0) / Math.max(1, fps);
-    return `${seconds.toFixed(1).replace('.', ',')} s`;
+    return `${seconds.toFixed(decimals).replace('.', ',')} s`;
+  }
+  function parseSecondsInput(value) {
+    const text = String(value ?? '').trim().replace(/\s*s$/i, '').replace(',', '.');
+    if (!text) return NaN;
+    const seconds = Number(text);
+    return Number.isFinite(seconds) ? seconds : NaN;
+  }
+  function updateTimelineTimeInput(frame = globalPlaybackFrame, force = false) {
+    const input = $('#timelineTimeInput');
+    if (!input || (!force && document.activeElement === input)) return;
+    input.value = (Math.max(0, Number(frame) || 0) / Math.max(1, fps)).toFixed(2).replace('.', ',');
+  }
+  function motionKeyframeTime(keyframe, sourceFps = fps) {
+    const savedTime = Number(keyframe?.time);
+    return Number.isFinite(savedTime) ? Math.max(0, savedTime)
+      : Math.max(0, Number(keyframe?.frame) || 0) / Math.max(1, sourceFps);
+  }
+  function motionKeyframeAtFrame(clip, frame) {
+    const time = Math.max(0, Number(frame) || 0) / Math.max(1, fps);
+    return (clip?.keyframes || []).find((keyframe) => Math.abs(motionKeyframeTime(keyframe) - time) < 0.000001) || null;
+  }
+  function motionClipDurationFrames(clip) {
+    return Math.max(0.001, Number(clip?.duration) || 1);
+  }
+  function motionClipLastPosition(clip) {
+    return Math.max(0, motionClipDurationFrames(clip) - 0.000001);
   }
   function clipFrameBudget(clip) {
-    return Math.max(1, 2400 - Math.max(0, Math.floor(Number(clip?.start) || 0)));
+    return Math.max(0.001, timelineFrameLimit() - Math.max(0, Number(clip?.start) || 0));
   }
   function isEditableClip(clip) {
     return ['animation', 'reference'].includes(clip?.type);
@@ -319,12 +379,15 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     else layer.frames = saved;
     setSublayerDurations(clip, layer, saved.map((_, index) => previousDurations[index] || 1));
   }
-  function normalizeFrameDurations(values, length) {
-    let remaining = 2400;
+  function normalizeFrameDurations(values, length, frameLimit = timelineFrameLimit()) {
+    const limit = Math.max(1, Number(frameLimit) || timelineFrameLimit());
+    let remaining = limit;
+    const minimumExposure = 0.000001;
     return Array.from({ length }, (_, index) => {
-      const requested = Math.max(1, Math.min(120, Math.round(Number(values?.[index]) || 1)));
-      const minimumForRest = Math.max(0, length - index - 1);
-      const exposure = Math.min(requested, Math.max(1, remaining - minimumForRest));
+      const raw = Number(values?.[index]);
+      const requested = Number.isFinite(raw) && raw > 0 ? Math.max(minimumExposure, Math.min(limit, raw)) : 1;
+      const minimumForRest = Math.max(0, length - index - 1) * minimumExposure;
+      const exposure = Math.max(minimumExposure, Math.min(requested, remaining - minimumForRest));
       remaining -= exposure;
       return exposure;
     });
@@ -334,12 +397,45 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const saved = layer?.id === clip?.baseSublayerId ? clip?.frameDurations : layer?.frameDurations;
     return normalizeFrameDurations(saved, length);
   }
+  function getSublayerDurationSeconds(clip, layer, sourceFps = fps) {
+    const durations = getSublayerDurations(clip, layer);
+    const saved = layer?.id === clip?.baseSublayerId ? clip?.frameDurationSeconds : layer?.frameDurationSeconds;
+    if (Array.isArray(saved) && saved.length === durations.length
+      && saved.every((value) => Number.isFinite(Number(value)) && Number(value) > 0)) {
+      return saved.map((value) => Number(value));
+    }
+    return durations.map((duration) => duration / Math.max(1, sourceFps));
+  }
   function setSublayerDurations(clip, layer, values) {
     if (!clip || !layer) return;
     const length = getSublayerFrames(clip, layer).length;
     const durations = normalizeFrameDurations(values, length);
-    if (layer.id === clip.baseSublayerId) clip.frameDurations = durations;
-    else layer.frameDurations = durations;
+    const durationSeconds = durations.map((duration) => duration / Math.max(1, fps));
+    if (layer.id === clip.baseSublayerId) {
+      clip.frameDurations = durations;
+      clip.frameDurationSeconds = durationSeconds;
+    } else {
+      layer.frameDurations = durations;
+      layer.frameDurationSeconds = durationSeconds;
+    }
+  }
+  function setSublayerDurationsFromSeconds(clip, layer, values, targetFps = fps) {
+    if (!clip || !layer) return;
+    const length = getSublayerFrames(clip, layer).length;
+    const safeFps = Math.max(1, targetFps);
+    const requestedSeconds = Array.from({ length }, (_, index) => {
+      const value = Number(values?.[index]);
+      return Number.isFinite(value) && value > 0 ? value : 1 / safeFps;
+    });
+    const durations = normalizeFrameDurations(requestedSeconds.map((seconds) => seconds * safeFps), length, timelineFrameLimit(safeFps));
+    const durationSeconds = durations.map((duration) => duration / safeFps);
+    if (layer.id === clip.baseSublayerId) {
+      clip.frameDurations = durations;
+      clip.frameDurationSeconds = durationSeconds;
+    } else {
+      layer.frameDurations = durations;
+      layer.frameDurationSeconds = durationSeconds;
+    }
   }
   function insertActiveFrame(index, canvas, exposure = 1) {
     const clip = activeClip();
@@ -354,6 +450,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
         ...keyframe, frame: keyframe.frame >= index ? keyframe.frame + 1 : keyframe.frame,
       }));
       clip.duration = Math.max(Number(clip.duration) || 0, clipTimelineDuration(clip));
+      syncClipTimeSeconds(clip);
     }
   }
   function removeActiveFrame(index) {
@@ -372,11 +469,12 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       layer.keyframes = (layer.keyframes || []).filter((keyframe) => keyframe.frame !== index)
         .map((keyframe) => ({ ...keyframe, frame: keyframe.frame > index ? keyframe.frame - 1 : keyframe.frame }));
       clip.duration = Math.max(1, Math.min(Number(clip.duration) || 1, Math.max(1, clipTimelineDuration(clip))));
+      syncClipTimeSeconds(clip);
     }
     return durations;
   }
   function sublayerTimelineDuration(clip, layer) {
-    return Math.min(2400, getSublayerDurations(clip, layer).reduce((sum, duration) => sum + duration, 0));
+    return Math.min(timelineFrameLimit(), getSublayerDurations(clip, layer).reduce((sum, duration) => sum + duration, 0));
   }
   function clipTimelineDuration(clip) {
     return getClipSublayers(clip).reduce((duration, layer) => Math.max(duration, sublayerTimelineDuration(clip, layer)), 0);
@@ -384,7 +482,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   function sublayerFrameIndexAtTime(clip, layer, time) {
     const durations = getSublayerDurations(clip, layer);
     if (!durations.length) return 0;
-    const localTime = Math.max(0, Math.floor(time));
+    const localTime = Math.max(0, Number(time) || 0);
     let end = 0;
     for (let index = 0; index < durations.length; index++) {
       end += durations[index];
@@ -507,10 +605,10 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const activeMotions = clips.filter((motion) => motion.type === 'motion' && motion.id !== excludeMotionId
       && (motion.targets || []).some((target) => `${target.clipId}:${target.sublayerId}` === targetKey)
       && globalFrame >= (Number(motion.start) || 0)
-      && globalFrame - (Number(motion.start) || 0) < Math.max(1, Number(motion.duration) || 1))
+      && globalFrame - (Number(motion.start) || 0) < motionClipDurationFrames(motion))
       .sort((a, b) => (Number(a.layer) || 0) - (Number(b.layer) || 0));
     return activeMotions.reduce((combined, motion) => composeTransforms(combined, motionTransformAtFrame(
-      motion, Math.floor(globalFrame - (Number(motion.start) || 0)),
+      motion, globalFrame - (Number(motion.start) || 0),
     )), defaultLayerTransform());
   }
   function currentRenderedLayerTransform() {
@@ -534,7 +632,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     if (!layer?.visible) return;
     const layerFrames = getSublayerFrames(clip, layer);
     if (!layerFrames.length) return;
-    const localTime = Math.max(0, Math.floor(frameNumber - (Number(clip.start) || 0)));
+    const localTime = Math.max(0, frameNumber - (Number(clip.start) || 0));
     const localFrame = sublayerFrameIndexAtTime(clip, layer, localTime);
     const imageData = layerFrames[localFrame];
     const image = mediaImage(imageData);
@@ -601,7 +699,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     });
   }
   function makeSublayer(name, layerFrames = [], id = createId(), type = 'animation') {
-    return { id, name, type, frames: layerFrames, current: 0, visible: true, opacity: 1, keyframes: [] };
+    return { id, name, type, frames: layerFrames, current: 0, visible: true, locked: false, opacity: 1, keyframes: [] };
   }
   function makeAnimationClip(name = `Animación ${clips.filter((clip) => clip.type === 'animation').length + 1}`, source = frames) {
     const clipFrames = source.length ? source.map((frame) => {
@@ -614,7 +712,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     return {
       id, name, type: 'animation', frames: clipFrames, frameDurations: clipFrames.map(() => 1), current: 0, duration: clipFrames.length, start: 0, layer: 1,
       baseSublayerId: sublayerId, activeSublayerId: sublayerId,
-      sublayers: [{ id: sublayerId, name: 'Capa 1', type: 'animation', current: 0, visible: true, opacity: 1, keyframes: [] }],
+      sublayers: [{ id: sublayerId, name: 'Capa 1', type: 'animation', current: 0, visible: true, locked: false, opacity: 1, keyframes: [] }],
     };
   }
   function makeReferenceClip(name = `Referencia ${clips.filter((clip) => clip.type === 'reference').length + 1}`) {
@@ -625,7 +723,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       id, name, type: 'reference', frames: [blank], frameDurations: [1], current: 0, duration: Math.max(1, timelineLength()), start: 0,
       layer: Math.max(1, ...clips.map((item) => (Number(item.layer) || 0) + 1)), opacity: 0.26, mediaData: '',
       baseSublayerId: sublayerId, activeSublayerId: sublayerId,
-      sublayers: [{ id: sublayerId, name: 'Capa 1', type: 'reference', current: 0, visible: true, opacity: 1, keyframes: [] }],
+      sublayers: [{ id: sublayerId, name: 'Capa 1', type: 'reference', current: 0, visible: true, locked: false, opacity: 1, keyframes: [] }],
     };
   }
   function saveActiveClipFrames() {
@@ -636,6 +734,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     layer.current = current;
     clip.current = current;
     clip.duration = Math.max(Number(clip.duration) || 0, clipTimelineDuration(clip));
+    syncClipTimeSeconds(clip);
   }
   function clipTypeName(type) {
     return ({ animation: 'ANIMACIÓN', motion: 'MOVIMIENTO · KEYFRAMES', video: 'VIDEO · BETA', background: 'FONDO', reference: 'REFERENCIA', audio: 'AUDIO · MP3' })[type] || 'CAPA';
@@ -656,9 +755,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       $('#keyframeBtn').textContent = hasKeyframe ? '◆' : '◇';
       $('#keyframeBtn').title = hasKeyframe ? 'Quitar/editar fotograma clave' : 'Agregar fotograma clave';
     } else if (isMotion) {
-      const localFrame = Math.floor(globalPlaybackFrame - (Number(clip.start) || 0));
-      const inRange = localFrame >= 0 && localFrame < Math.max(1, Number(clip.duration) || 1);
-      const hasKeyframe = inRange && Boolean((clip.keyframes || []).some((keyframe) => keyframe.frame === localFrame));
+      const localFrame = globalPlaybackFrame - (Number(clip.start) || 0);
+      const inRange = localFrame >= 0 && localFrame < motionClipDurationFrames(clip);
+      const hasKeyframe = inRange && Boolean(motionKeyframeAtFrame(clip, localFrame));
       $('#keyframeBtn').classList.toggle('selected', hasKeyframe);
       $('#keyframeBtn').textContent = hasKeyframe ? '◆' : '◇';
       $('#keyframeBtn').title = hasKeyframe ? 'Quitar keyframe de movimiento aquí' : 'Agregar keyframe de movimiento (Alight Motion)';
@@ -752,6 +851,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const copy = { ...clip };
     if (Array.isArray(clip.frames)) copy.frames = [...clip.frames];
     if (Array.isArray(clip.frameDurations)) copy.frameDurations = [...clip.frameDurations];
+    if (Array.isArray(clip.frameDurationSeconds)) copy.frameDurationSeconds = [...clip.frameDurationSeconds];
     if (Array.isArray(clip.keyframes)) copy.keyframes = clip.keyframes.map((keyframe) => ({ ...keyframe }));
     if (Array.isArray(clip.targets)) copy.targets = clip.targets.map((target) => ({ ...target }));
     if (Array.isArray(clip.sublayers)) {
@@ -759,6 +859,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
         ...layer,
         ...(Array.isArray(layer.frames) ? { frames: [...layer.frames] } : {}),
         ...(Array.isArray(layer.frameDurations) ? { frameDurations: [...layer.frameDurations] } : {}),
+        ...(Array.isArray(layer.frameDurationSeconds) ? { frameDurationSeconds: [...layer.frameDurationSeconds] } : {}),
         keyframes: Array.isArray(layer.keyframes) ? layer.keyframes.map((keyframe) => ({ ...keyframe })) : [],
       }));
     }
@@ -940,7 +1041,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       const bounds = frameTransformState?.kind === 'motion'
         ? frameTransformState.bounds : motionSelectionBounds(clip, globalFrame);
       if (!bounds) return;
-      const localFrame = Math.floor(globalFrame - (Number(clip.start) || 0));
+      const localFrame = Math.max(0, globalFrame - (Number(clip.start) || 0));
       drawTransformSelection(pctx, bounds, motionTransformAtFrame(clip, localFrame));
     }
   }
@@ -1038,12 +1139,16 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       clipId: clip?.id || '',
       sublayerId: layer?.id || '',
       frameDurations: layer ? getSublayerDurations(clip, layer) : null,
+      frameDurationSeconds: layer ? getSublayerDurationSeconds(clip, layer) : null,
       keyframes: layer ? (layer.keyframes || []).map((keyframe) => ({ ...keyframe })) : null,
       motionKeyframes: clip?.type === 'motion' ? (clip.keyframes || []).map((keyframe) => ({ ...keyframe })) : null,
       motionTargets: clip?.type === 'motion' ? (clip.targets || []).map((target) => ({ ...target })) : null,
       clipDuration: clip?.duration,
+      clipDurationSeconds: clip ? clipDurationSeconds(clip) : null,
       framePlaybackCursor,
+      framePlaybackSeconds: framePlaybackCursor / Math.max(1, fps),
       globalPlaybackFrame,
+      globalPlaybackSeconds: globalPlaybackFrame / Math.max(1, fps),
       selectedStretchFrames: [...selectedStretchFrames],
     };
   }
@@ -1063,9 +1168,12 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   function timelineEndFrame() {
     const relevant = clips.filter((clip) => ['animation', 'motion', 'video', 'audio'].includes(clip.type));
     if (!relevant.length) return 1;
-    return Math.min(2400, Math.max(1, ...relevant.map((clip) => {
+    return Math.min(timelineFrameLimit(), Math.max(1, ...relevant.map((clip) => {
       const frameCount = isEditableClip(clip) ? clipTimelineDuration(clip) : 1;
-      return (Number(clip.start) || 0) + Math.max(1, Number(clip.duration) || frameCount || 1);
+      const duration = Number(clip.duration) || frameCount || 1;
+      const timedDuration = ['motion', 'video', 'audio'].includes(clip.type)
+        ? Math.max(0.001, duration) : Math.max(1, duration);
+      return (Number(clip.start) || 0) + timedDuration;
     })));
   }
 
@@ -1076,6 +1184,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   function setTimelineMode(mode) {
     if (timelineMode !== mode && isPlaying) stopPlayback();
     timelineMode = mode === 'frames' ? 'frames' : 'clips';
+    syncTimelineScale();
     if (timelineMode === 'clips') {
       activeStretchBarFrame = null;
       inlineStretchHistoryKey = '';
@@ -1088,6 +1197,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     });
     $('#timeline').classList.toggle('frame-editor-mode', timelineMode === 'frames');
     $('#timeline').classList.toggle('clip-editor-mode', timelineMode === 'clips');
+    $('#timelineTimeControl').hidden = timelineMode !== 'clips';
     if (timelineMode === 'clips') {
       $('#frameStatus').textContent = `${formatTimelineSeconds(globalPlaybackFrame)} / ${formatTimelineSeconds(timelineEndFrame())} · ${clips.length} clips`;
       drawStaticMedia();
@@ -1102,19 +1212,27 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   function renderClipRuler(length = timelineLength()) {
     ruler.replaceChildren();
     const totalTicks = Math.max(length + 2, 12);
-    const halfStep = fps >= 8 ? Math.max(1, Math.round(fps / 2)) : 0;
-    for (let frame = 0; frame < totalTicks; frame++) {
+    const unit = timelineUnit();
+    const halfStep = fps >= 8 && fps <= 30 && fps % 2 === 0 ? fps / 2 : 0;
+    const labelStep = fps <= 12 ? 1 : halfStep || fps;
+    ruler.style.position = 'relative';
+    ruler.style.backgroundImage = `repeating-linear-gradient(90deg, #32333a 0 1px, transparent 1px ${unit}px)`;
+    ruler.style.backgroundSize = `${unit}px 100%`;
+    ruler.style.width = `${Math.max($('#framesViewport').clientWidth - timelinePad(), totalTicks * unit)}px`;
+    for (let frame = 0; frame < totalTicks; frame += labelStep) {
       const tick = document.createElement('div');
       const isMajor = frame % fps === 0;
       const isHalf = !isMajor && halfStep > 0 && frame % halfStep === 0;
       tick.className = `ruler-tick${isMajor ? ' second-major' : isHalf ? ' second-half' : ''}`;
+      tick.style.position = 'absolute';
+      tick.style.left = `${frame * unit}px`;
+      tick.style.width = `${unit}px`;
+      tick.style.flex = 'none';
       if (isMajor) tick.textContent = `${Math.round(frame / fps)}s`;
       else if (isHalf) tick.textContent = `${(frame / fps).toFixed(1)}s`;
-      else tick.textContent = `${frame + 1}`;
+      else if (fps <= 12) tick.textContent = `${frame + 1}`;
       ruler.appendChild(tick);
     }
-    const unit = timelineUnit();
-    ruler.style.width = `${Math.max($('#framesViewport').clientWidth - timelinePad(), totalTicks * unit)}px`;
   }
 
   function renderClips() {
@@ -1134,7 +1252,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const unit = timelineUnit();
     clips.forEach((clip) => {
       const clipFrameCount = isEditableClip(clip) ? clipTimelineDuration(clip) : clip.frames?.length || 1;
-      const duration = Math.max(1, Number(clip.duration) || clipFrameCount || 1);
+      const subframeTimed = ['motion', 'audio', 'video'].includes(clip.type);
+      const duration = subframeTimed ? Math.max(0.001, Number(clip.duration) || 1)
+        : Math.max(1, Number(clip.duration) || clipFrameCount || 1);
       const layer = Math.max(0, Number(clip.layer) || 0);
       const card = document.createElement('div');
       card.className = `clip-layer-card${clip.id === activeClipId ? ' selected' : ''}${clip.type !== 'animation' ? ` ${clip.type}` : ''}`;
@@ -1149,7 +1269,8 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       const meta = document.createElement('span');
       const sublayerCount = isEditableClip(clip) ? getClipSublayers(clip).length : 0;
       const targetCount = clip.type === 'motion' ? (clip.targets || []).length : 0;
-      meta.textContent = `${clipTypeName(clip.type)} · ${duration}f (${formatTimelineSeconds(duration)}) · Capa ${layer + 1}${sublayerCount > 1 ? ` · ${sublayerCount} subcapas` : ''}${clip.type === 'motion' ? ` · ${targetCount} capas` : ''}`;
+      const durationLabel = clip.type === 'motion' ? formatTimelineSeconds(duration) : `${duration}f (${formatTimelineSeconds(duration)})`;
+      meta.textContent = `${clipTypeName(clip.type)} · ${durationLabel} · Capa ${layer + 1}${sublayerCount > 1 ? ` · ${sublayerCount} subcapas` : ''}${clip.type === 'motion' ? ` · ${targetCount} capas` : ''}`;
       copy.append(title, meta);
       const actions = document.createElement('span');
       actions.className = 'clip-layer-actions';
@@ -1168,6 +1289,13 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       select.title = isEditableClip(clip) ? 'Editar fotogramas del clip' : 'Seleccionar clip';
       select.setAttribute('aria-label', `Seleccionar ${clip.name}`);
       select.textContent = '↗';
+      const settings = document.createElement('button');
+      settings.type = 'button';
+      settings.className = 'clip-settings-button';
+      settings.dataset.action = 'settings';
+      settings.title = 'Ajustes del clip';
+      settings.setAttribute('aria-label', `Ajustes de ${clip.name}`);
+      settings.textContent = '⚙';
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'clip-delete';
@@ -1184,7 +1312,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
         changeAsset.textContent = '↑';
         actions.appendChild(changeAsset);
       }
-      actions.append(select, remove);
+      actions.append(settings, select, remove);
       card.append(icon, copy, actions);
       list.appendChild(card);
 
@@ -1195,23 +1323,24 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       block.dataset.layer = String(layer);
       block.style.left = `${Math.max(0, Number(clip.start) || 0) * unit}px`;
       block.style.top = `${layer * 36 + 4}px`;
-      block.style.width = `${Math.max(unit - 7, duration * unit - 4)}px`;
+      block.style.width = `${Math.max(subframeTimed ? 14 : unit - 7, duration * unit - 4)}px`;
       block.title = clip.type === 'motion'
         ? `${clip.name} · toca para seleccionar; pulsa ⊞ para ver los clips dentro`
         : `${clip.name} · ${duration}f · clic para seleccionar, doble clic para editar`;
       const blockName = document.createElement('strong');
       blockName.textContent = `${icon.textContent} ${clip.name}`;
       const blockDuration = document.createElement('small');
-      blockDuration.textContent = `${duration}f`;
+      blockDuration.textContent = clip.type === 'motion' ? formatTimelineSeconds(duration) : `${duration}f`;
       block.append(blockName, blockDuration);
       if (clip.type === 'motion') {
         const kfOverlay = document.createElement('span');
         kfOverlay.className = 'clip-inline-kfs';
         const activeLocalFrame = clip.id === activeClipId
-          ? Math.floor(globalPlaybackFrame - (Number(clip.start) || 0)) : -1;
+          ? globalPlaybackFrame - (Number(clip.start) || 0) : -1;
         (clip.keyframes || []).forEach((keyframe) => {
           const dot = document.createElement('span');
-          dot.className = `clip-inline-kf-dot${keyframe.frame === activeLocalFrame ? ' active' : ''}`;
+          const isActiveKeyframe = clip.id === activeClipId && motionKeyframeAtFrame(clip, activeLocalFrame) === keyframe;
+          dot.className = `clip-inline-kf-dot${isActiveKeyframe ? ' active' : ''}`;
           dot.dataset.motionKfFrame = String(keyframe.frame);
           dot.dataset.clipId = clip.id;
           dot.style.left = `${Math.max(6, keyframe.frame * unit)}px`;
@@ -1249,6 +1378,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     }
     const cursor = timelineMode === 'clips' ? globalPlaybackFrame : (isPlaying ? framePlaybackCursor : current);
     setPlayheadPosition(cursor, timelineMode);
+    if (timelineMode === 'clips') updateTimelineTimeInput(cursor);
     syncClipHeader();
   }
 
@@ -1280,9 +1410,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     } else if (target.type === 'motion') {
       activeSublayerId = '';
       const start = Math.max(0, Number(target.start) || 0);
-      const duration = Math.max(1, Number(target.duration) || 1);
+      const duration = motionClipDurationFrames(target);
       if (globalPlaybackFrame < start || globalPlaybackFrame >= start + duration) globalPlaybackFrame = start;
-      motionEditorFrame = Math.max(0, Math.min(duration - 1, globalPlaybackFrame - start));
+      motionEditorFrame = Math.max(0, Math.min(motionClipLastPosition(target), globalPlaybackFrame - start));
       motionTransformDraft = null;
       setTimelineMode('clips');
       renderComposition(globalPlaybackFrame);
@@ -1305,6 +1435,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     resetFrameEditorContext();
     const clip = makeAnimationClip(undefined, [blankFrame()]);
     clip.start = globalPlaybackFrame;
+    syncClipTimeSeconds(clip);
     clip.layer = Math.max(1, ...clips.map((item) => (Number(item.layer) || 0) + 1));
     clips.push(clip);
     activeClipId = clip.id;
@@ -1329,11 +1460,15 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       ? [currentClip] : clips.filter((clip) => clip.type === 'animation');
     const targets = targetClips.flatMap((clip) => getClipSublayers(clip)
       .map((layer) => ({ clipId: clip.id, sublayerId: layer.id })));
+    const start = Math.max(0, Math.min(timelineFrameLimit() - 1, Number(globalPlaybackFrame) || 0));
+    const duration = Math.max(0.001, Math.min(timelineLength(), timelineFrameLimit() - start));
     return {
       id: createId(), name: name || `Movimiento De keyframes${count > 1 ? ` ${count}` : ''}`, type: 'motion',
-      start: Math.max(0, Math.min(2399, Math.floor(Number(globalPlaybackFrame) || 0))),
+      start,
+      startSeconds: start / Math.max(1, fps),
       layer: Math.max(1, ...clips.map((item) => (Number(item.layer) || 0) + 1)),
-      duration: Math.max(1, Math.min(timelineLength(), 2400 - Math.max(0, Math.floor(Number(globalPlaybackFrame) || 0)))),
+      duration,
+      durationSeconds: duration / Math.max(1, fps),
       keyframes: [], targets,
     };
   }
@@ -1361,6 +1496,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     saveActiveClipFrames();
     resetFrameEditorContext();
     const clip = makeReferenceClip();
+    syncClipTimeSeconds(clip);
     clips.push(clip);
     activeClipId = clip.id;
     activeSublayerId = clip.activeSublayerId;
@@ -1383,8 +1519,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     saveActiveClipFrames();
     resetFrameEditorContext();
     const number = clips.filter((clip) => clip.type === 'video').length + 1;
-    const start = Math.max(0, Math.min(2399, Math.floor(Number(globalPlaybackFrame) || 0)));
-    const clip = { id: createId(), name: `Video ${number}`, type: 'video', start, layer: clips.length, duration: Math.min(24, 2400 - start) };
+    const start = Math.max(0, Math.min(timelineFrameLimit() - 1, Number(globalPlaybackFrame) || 0));
+    const clip = { id: createId(), name: `Video ${number}`, type: 'video', start, layer: clips.length, duration: Math.min(24, timelineFrameLimit() - start) };
+    syncClipTimeSeconds(clip);
     clips.push(clip);
     activeClipId = clip.id;
     activeSublayerId = '';
@@ -1402,17 +1539,18 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     resetFrameEditorContext();
     const counts = clips.filter((clip) => clip.type === type).length + 1;
     const isBackground = type === 'background';
-    const start = isBackground ? 0 : Math.max(0, Math.min(2399, Math.floor(Number(globalPlaybackFrame) || 0)));
+    const start = isBackground ? 0 : Math.max(0, Math.min(timelineFrameLimit() - 1, Number(globalPlaybackFrame) || 0));
     const clip = {
       id: createId(),
       name: ({ background: 'Fondo', reference: 'Referencia', audio: 'Audio' })[type] + ` ${counts}`,
       type,
       start,
       layer: isBackground ? 0 : Math.max(1, ...clips.map((item) => (Number(item.layer) || 0) + 1)),
-      duration: type === 'audio' ? 1 : Math.min(Math.max(1, timelineLength()), 2400 - start),
+      duration: type === 'audio' ? 1 : Math.min(Math.max(1, timelineLength()), timelineFrameLimit() - start),
       opacity: type === 'reference' ? 0.26 : 1,
       mediaData: '',
     };
+    syncClipTimeSeconds(clip);
     clips.push(clip);
     activeClipId = clip.id;
     activeSublayerId = '';
@@ -1473,7 +1611,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     [...layers].reverse().forEach((layer) => {
       const order = layers.indexOf(layer);
       const card = document.createElement('article');
-      card.className = `sublayer-card${layer.id === activeSublayerId ? ' selected' : ''}${layer.visible ? '' : ' hidden-layer'}`;
+      card.className = `sublayer-card${layer.id === activeSublayerId ? ' selected' : ''}${layer.visible ? '' : ' hidden-layer'}${layer.locked ? ' locked-layer' : ''}`;
       card.dataset.sublayerId = layer.id;
       const select = document.createElement('button');
       select.type = 'button';
@@ -1497,10 +1635,16 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
         button.setAttribute('aria-label', `${label}: ${layer.name}`);
         button.textContent = text;
         button.disabled = disabled;
+        if (action === 'lock') {
+          button.classList.add('layer-lock-button');
+          if (layer.locked) button.classList.add('locked');
+        }
         return button;
       };
       actions.append(
         makeAction('visibility', layer.visible ? 'Ocultar subcapa' : 'Mostrar subcapa', layer.visible ? '◉' : '○'),
+        makeAction('lock', layer.locked ? 'Desbloquear subcapa' : 'Bloquear subcapa', layer.locked ? '🔒' : '🔓'),
+        makeAction('duplicate', 'Duplicar subcapa', '▣'),
         makeAction('up', 'Subir subcapa', '↑', order === layers.length - 1),
         makeAction('down', 'Bajar subcapa', '↓', order === 0),
         makeAction('rename', 'Renombrar subcapa', '✎'),
@@ -1576,6 +1720,30 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     persist();
     notify(`${layer.name} añadida`);
   }
+  async function duplicateSublayer(id) {
+    const clip = activeClip();
+    if (!isEditableClip(clip)) return;
+    const source = getClipSublayers(clip).find((layer) => layer.id === id);
+    if (!source) return;
+    saveActiveClipFrames();
+    const sourceFrames = [...getSublayerFrames(clip, source)];
+    const duplicate = makeSublayer(`${source.name} copia`, sourceFrames, undefined, clip.type);
+    duplicate.current = Number(source.current) || 0;
+    duplicate.visible = source.visible !== false;
+    duplicate.locked = false;
+    duplicate.opacity = Number.isFinite(Number(source.opacity)) ? source.opacity : 1;
+    duplicate.frameDurations = getSublayerDurations(clip, source);
+    duplicate.frameDurationSeconds = getSublayerDurationSeconds(clip, source);
+    duplicate.keyframes = (source.keyframes || []).map((keyframe) => ({ ...keyframe }));
+    const layers = getClipSublayers(clip);
+    layers.splice(layers.indexOf(source) + 1, 0, duplicate);
+    clip.activeSublayerId = duplicate.id;
+    activeSublayerId = duplicate.id;
+    await loadSublayer(clip, duplicate);
+    renderSublayers();
+    notify(`${duplicate.name} creada`);
+  }
+
   async function removeSublayer(id) {
     const clip = activeClip();
     const layers = getClipSublayers(clip);
@@ -1586,11 +1754,17 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const wasActive = removed.id === activeSublayerId;
     const next = layers.find((layer) => layer.id !== id);
     const nextFrames = next ? [...getSublayerFrames(clip, next)] : [];
+    const nextDurations = next ? getSublayerDurations(clip, next) : [];
+    const nextDurationSeconds = next ? getSublayerDurationSeconds(clip, next) : [];
     layers.splice(index, 1);
     if (removed.id === clip.baseSublayerId && next) {
       clip.baseSublayerId = next.id;
       clip.frames = nextFrames;
+      clip.frameDurations = nextDurations;
+      clip.frameDurationSeconds = nextDurationSeconds;
       delete next.frames;
+      delete next.frameDurations;
+      delete next.frameDurationSeconds;
     }
     if (wasActive && next) {
       activeSublayerId = next.id;
@@ -1717,13 +1891,17 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     $('#motionSelectAllBtn').textContent = allTargets.length && selected.size === allTargets.length
       ? 'Deseleccionar todas' : 'Seleccionar todas';
   }
+  function motionTimelineFrameWidth() {
+    return Math.max(5, 480 / Math.max(1, fps));
+  }
   function renderMotionTimeline(clip) {
-    const duration = Math.max(1, Math.min(2400, Number(clip.duration) || 1));
+    const duration = motionClipDurationFrames(clip);
+    const visibleFrames = Math.max(1, Math.ceil(duration));
     const viewport = $('#motionTimelineViewport');
     const track = $('#motionTimelineTrack');
-    const frameWidth = 24;
+    const frameWidth = motionTimelineFrameWidth();
     track.replaceChildren();
-    track.style.width = `${Math.max(viewport.clientWidth, duration * frameWidth)}px`;
+    track.style.width = `${Math.max(viewport.clientWidth, visibleFrames * frameWidth)}px`;
     track.style.setProperty('--motion-frame-width', `${frameWidth}px`);
     const ruler = document.createElement('div');
     ruler.className = 'motion-timeline-ruler';
@@ -1732,11 +1910,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     (clip.keyframes || []).forEach((keyframe) => {
       const marker = document.createElement('button');
       marker.type = 'button';
-      marker.className = `motion-keyframe-marker${keyframe.frame === motionEditorFrame ? ' selected' : ''}`;
+      marker.className = `motion-keyframe-marker${motionKeyframeAtFrame(clip, motionEditorFrame) === keyframe ? ' selected' : ''}`;
       marker.dataset.motionFrame = String(keyframe.frame);
       marker.style.left = `${keyframe.frame * frameWidth + frameWidth / 2}px`;
-      marker.title = `Fotograma clave ${keyframe.frame + 1}`;
-      marker.setAttribute('aria-label', `Ir al fotograma clave ${keyframe.frame + 1}`);
+      marker.title = `Keyframe · ${formatTimelineSeconds(keyframe.frame)}`;
+      marker.setAttribute('aria-label', `Ir al keyframe en ${formatTimelineSeconds(keyframe.frame)}`);
       marker.textContent = '◆';
       track.appendChild(marker);
     });
@@ -1745,14 +1923,13 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     playheadMarker.style.left = `${motionEditorFrame * frameWidth + frameWidth / 2}px`;
     playheadMarker.setAttribute('aria-hidden', 'true');
     track.appendChild(playheadMarker);
-    $('#motionFrameRange').max = String(duration - 1);
+    $('#motionFrameRange').max = String(motionClipLastPosition(clip));
     $('#motionFrameRange').value = String(motionEditorFrame);
-    $('#motionFrameLabel').textContent = `${motionEditorFrame + 1} / ${duration}`;
+    $('#motionFrameLabel').textContent = `${formatTimelineSeconds(motionEditorFrame)} · f${(motionEditorFrame + 1).toFixed(2)}`;
   }
   function renderMotionEditor(clip = activeClip()) {
     if (!clip || clip.type !== 'motion') return;
-    const duration = Math.max(1, Number(clip.duration) || 1);
-    motionEditorFrame = Math.max(0, Math.min(duration - 1, motionEditorFrame));
+    motionEditorFrame = Math.max(0, Math.min(motionClipLastPosition(clip), motionEditorFrame));
     $('#motionEditorTitle').textContent = clip.name;
     renderMotionTargets(clip);
     renderMotionTimeline(clip);
@@ -1766,7 +1943,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     $('#motionYValue').textContent = `${Math.round(value.y)} px`;
     $('#motionScaleValue').textContent = `${Math.round(value.scale * 100)}%`;
     $('#motionRotationValue').textContent = `${Math.round(value.rotation)}°`;
-    const hasKeyframe = (clip.keyframes || []).some((keyframe) => keyframe.frame === motionEditorFrame);
+    const hasKeyframe = Boolean(motionKeyframeAtFrame(clip, motionEditorFrame));
     $('#motionSaveKeyframeBtn').textContent = hasKeyframe ? 'Actualizar fotograma clave' : 'Crear fotograma clave';
     $('#motionDeleteKeyframeBtn').hidden = !hasKeyframe;
   }
@@ -1774,8 +1951,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     if (!clip || clip.type !== 'motion') return;
     if (isPlaying) stopPlayback();
     const start = Math.max(0, Number(clip.start) || 0);
-    const duration = Math.max(1, Number(clip.duration) || 1);
-    motionEditorFrame = Math.max(0, Math.min(duration - 1, Math.floor(globalPlaybackFrame - start)));
+    motionEditorFrame = Math.max(0, Math.min(motionClipLastPosition(clip), globalPlaybackFrame - start));
     globalPlaybackFrame = start + motionEditorFrame;
     renderMotionEditor(clip);
     $('#motionEditorModal').hidden = false;
@@ -1785,7 +1961,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   function setMotionEditorFrame(frame) {
     const clip = activeClip();
     if (clip?.type !== 'motion') return;
-    motionEditorFrame = Math.max(0, Math.min(Math.max(1, Number(clip.duration) || 1) - 1, Math.floor(frame)));
+    motionEditorFrame = Math.max(0, Math.min(motionClipLastPosition(clip), Number(frame) || 0));
     globalPlaybackFrame = (Number(clip.start) || 0) + motionEditorFrame;
     motionTransformDraft = null;
     renderMotionEditor(clip);
@@ -1818,23 +1994,25 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     if (!Array.isArray(clip.keyframes)) clip.keyframes = [];
     const value = motionTransformDraft?.clipId === clip.id && motionTransformDraft.frame === motionEditorFrame
       ? normalizedTransform(motionTransformDraft.value) : motionTransformAtFrame(clip, motionEditorFrame);
-    const existing = clip.keyframes.find((keyframe) => keyframe.frame === motionEditorFrame);
-    if (existing) Object.assign(existing, value);
-    else clip.keyframes.push({ frame: motionEditorFrame, ...value });
+    const time = Math.max(0, motionEditorFrame / Math.max(1, fps));
+    const existing = motionKeyframeAtFrame(clip, motionEditorFrame);
+    if (existing) Object.assign(existing, { frame: motionEditorFrame, time, ...value });
+    else clip.keyframes.push({ frame: motionEditorFrame, time, ...value });
     clip.keyframes.sort((a, b) => a.frame - b.frame);
     motionTransformDraft = null;
     renderMotionEditor(clip);
     renderComposition(globalPlaybackFrame);
     renderClips();
     persist();
-    notify(`Movimiento · clave ${motionEditorFrame + 1} guardada`);
+    notify(`Keyframe guardado · ${formatTimelineSeconds(motionEditorFrame)}`);
   }
   function deleteMotionKeyframe() {
     const clip = activeClip();
     if (clip?.type !== 'motion') return;
-    if (!(clip.keyframes || []).some((keyframe) => keyframe.frame === motionEditorFrame)) return;
+    const target = motionKeyframeAtFrame(clip, motionEditorFrame);
+    if (!target) return;
     pushHistory();
-    clip.keyframes = (clip.keyframes || []).filter((keyframe) => keyframe.frame !== motionEditorFrame);
+    clip.keyframes = (clip.keyframes || []).filter((keyframe) => keyframe !== target);
     motionTransformDraft = null;
     renderMotionEditor(clip);
     renderComposition(globalPlaybackFrame);
@@ -1845,14 +2023,14 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   function toggleMotionKeyframeAtPlayhead(clip = activeClip()) {
     if (!clip || clip.type !== 'motion') return false;
     const start = Math.max(0, Number(clip.start) || 0);
-    const duration = Math.max(1, Number(clip.duration) || 1);
-    const localFrame = Math.floor(globalPlaybackFrame - start);
+    const duration = motionClipDurationFrames(clip);
+    const localFrame = globalPlaybackFrame - start;
     if (localFrame < 0 || localFrame >= duration) {
       notify('Coloca el cabezal sobre el clip de Movimiento para añadir un keyframe');
       return false;
     }
     motionEditorFrame = localFrame;
-    const exists = (clip.keyframes || []).some((keyframe) => keyframe.frame === localFrame);
+    const exists = Boolean(motionKeyframeAtFrame(clip, localFrame));
     if (exists) {
       deleteMotionKeyframe();
     } else {
@@ -1863,15 +2041,15 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   function renderMotionKeyframeBar(clip = activeClip()) {
     if (!clip || clip.type !== 'motion') return;
     const start = Math.max(0, Number(clip.start) || 0);
-    const duration = Math.max(1, Number(clip.duration) || 1);
-    const rawLocal = Math.floor(globalPlaybackFrame - start);
-    const clampedLocal = Math.max(0, Math.min(duration - 1, rawLocal));
+    const duration = motionClipDurationFrames(clip);
+    const rawLocal = globalPlaybackFrame - start;
+    const clampedLocal = Math.max(0, Math.min(motionClipLastPosition(clip), rawLocal));
     const inRange = rawLocal >= 0 && rawLocal < duration;
     const value = motionTransformAtFrame(clip, clampedLocal);
     const keyframes = (clip.keyframes || []).slice().sort((a, b) => a.frame - b.frame);
-    const hasHere = inRange && keyframes.some((keyframe) => keyframe.frame === rawLocal);
+    const hasHere = inRange && Boolean(motionKeyframeAtFrame(clip, rawLocal));
     $('#mkbClipName').textContent = `${clip.name} (${(clip.targets || []).length} capas)`;
-    $('#mkbTimeLabel').textContent = `${formatTimelineSeconds(globalPlaybackFrame)} · f${clampedLocal + 1}${inRange ? '' : ' (fuera)'}`;
+    $('#mkbTimeLabel').textContent = `${formatTimelineSeconds(globalPlaybackFrame)} · f${(clampedLocal + 1).toFixed(2)}${inRange ? '' : ' (fuera)'}`;
     $('#mkbToggleBtn').textContent = hasHere ? '◆' : '◇';
     $('#mkbToggleBtn').classList.toggle('active', hasHere);
     $('#mkbPrevBtn').disabled = !keyframes.some((keyframe) => keyframe.frame < rawLocal);
@@ -1889,10 +2067,10 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const clip = activeClip();
     if (clip?.type !== 'motion') return;
     const start = Math.max(0, Number(clip.start) || 0);
-    const duration = Math.max(1, Number(clip.duration) || 1);
-    let localFrame = Math.floor(globalPlaybackFrame - start);
+    const duration = motionClipDurationFrames(clip);
+    let localFrame = globalPlaybackFrame - start;
     if (localFrame < 0 || localFrame >= duration) {
-      localFrame = Math.max(0, Math.min(duration - 1, localFrame));
+      localFrame = Math.max(0, Math.min(motionClipLastPosition(clip), localFrame));
       globalPlaybackFrame = start + localFrame;
     }
     motionEditorFrame = localFrame;
@@ -1928,6 +2106,82 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     openClips();
     $('#clipTypeMenu').hidden = false;
   }
+  function openClipSettings(id) {
+    const clip = clips.find((item) => item.id === id);
+    if (!clip) return;
+    editingClipSettingsId = clip.id;
+    $('#clipSettingsTitle').textContent = `Ajustes · ${clip.name}`;
+    $('#clipSettingsName').value = clip.name;
+    $('#clipSettingsStart').value = ((Number(clip.start) || 0) / Math.max(1, fps)).toFixed(2).replace('.', ',');
+    $('#clipSettingsDuration').value = (Math.max(0.001, Number(clip.duration) || 1) / Math.max(1, fps)).toFixed(2).replace('.', ',');
+    $('#clipSettingsLayer').value = String(Math.max(1, (Number(clip.layer) || 0) + 1));
+    $('#clipSettingsLayer').disabled = clip.type === 'background';
+    $('#clipSettingsStart').disabled = clip.type === 'background';
+    $('#clipSettingsOpacityWrap').hidden = clip.type !== 'reference';
+    const referenceOpacity = Math.max(0.05, Math.min(1, Number(clip.opacity) || 0.26));
+    $('#clipSettingsOpacity').value = String(Math.round(referenceOpacity * 100));
+    $('#clipSettingsOpacityValue').textContent = `${Math.round(referenceOpacity * 100)}%`;
+    $('#clipSettingsHint').textContent = clip.type === 'motion'
+      ? 'El movimiento conserva sus tiempos y keyframes en segundos aunque cambies los FPS.'
+      : isEditableClip(clip) ? 'La duración del dibujo se ajusta a fotogramas completos; el inicio admite decimales.'
+        : 'Los tiempos se editan en segundos. También puedes cambiar la pista desde aquí.';
+    $('#clipSettingsModal').hidden = false;
+  }
+  function closeClipSettings() {
+    $('#clipSettingsModal').hidden = true;
+    editingClipSettingsId = '';
+  }
+  function saveClipSettings() {
+    const clip = clips.find((item) => item.id === editingClipSettingsId);
+    if (!clip) return closeClipSettings();
+    const name = $('#clipSettingsName').value.trim();
+    const startSeconds = parseSecondsInput($('#clipSettingsStart').value);
+    const durationSeconds = parseSecondsInput($('#clipSettingsDuration').value);
+    if (!name) return notify('Escribe un nombre para el clip');
+    if (!Number.isFinite(startSeconds) || startSeconds < 0 || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+      return notify('Inicio y duración deben ser tiempos válidos en segundos');
+    }
+    const requestedStart = clip.type === 'background' ? 0 : startSeconds * fps;
+    const nextStart = Math.max(0, Math.min(timelineFrameLimit() - 1, requestedStart));
+    const requestedDuration = durationSeconds * fps;
+    clip.name = name.slice(0, 48);
+    clip.start = nextStart;
+    clip.startSeconds = nextStart / Math.max(1, fps);
+    if (clip.type === 'motion') {
+      clip.startSeconds = nextStart / Math.max(1, fps);
+      clip.duration = Math.max(0.001, Math.min(timelineFrameLimit() - nextStart, requestedDuration));
+      clip.durationSeconds = clip.duration / Math.max(1, fps);
+      clip.keyframes = (clip.keyframes || []).filter((keyframe) => motionKeyframeTime(keyframe) < clip.durationSeconds);
+      motionTransformDraft = null;
+    } else if (isEditableClip(clip)) {
+      applyClipDuration(clip, Math.max(1, Math.min(timelineFrameLimit(), Math.round(requestedDuration))));
+    } else {
+      clip.duration = Math.max(0.001, Math.min(timelineFrameLimit() - nextStart, requestedDuration));
+    }
+    syncClipTimeSeconds(clip);
+    const requestedLayer = Number($('#clipSettingsLayer').value);
+    if (clip.type !== 'background' && Number.isFinite(requestedLayer)) {
+      clip.layer = Math.max(0, Math.min(32, Math.floor(requestedLayer) - 1));
+    }
+    if (clip.type === 'reference') clip.opacity = Math.max(0.05, Math.min(1, Number($('#clipSettingsOpacity').value) / 100));
+    const maxPlayhead = timelineLength();
+    globalPlaybackFrame = Math.max(0, Math.min(maxPlayhead, globalPlaybackFrame));
+    closeClipSettings();
+    renderClips();
+    if (timelineMode === 'clips') renderComposition(globalPlaybackFrame);
+    else drawMain();
+    persist();
+    notify(`${clip.name}: ajustes guardados`);
+  }
+  $('#closeClipSettings').addEventListener('click', closeClipSettings);
+  $('#cancelClipSettings').addEventListener('click', closeClipSettings);
+  $('#clipSettingsModal').addEventListener('click', (event) => {
+    if (event.target.id === 'clipSettingsModal') closeClipSettings();
+  });
+  $('#saveClipSettings').addEventListener('click', saveClipSettings);
+  $('#clipSettingsOpacity').addEventListener('input', (event) => {
+    $('#clipSettingsOpacityValue').textContent = `${event.target.value}%`;
+  });
 
   async function removeClip(id) {
     if (clips.length <= 1) return notify('Debe quedar al menos un clip');
@@ -1949,7 +2203,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     notify(`Se eliminó ${removed.name}`);
   }
   function applyClipDuration(clip, duration) {
-    const nextLength = Math.max(1, Math.min(clipFrameBudget(clip), Math.round(duration)));
+    const subframeTimed = ['motion', 'audio', 'video'].includes(clip?.type);
+    const requestedLength = Number(duration);
+    const nextLength = subframeTimed
+      ? Math.max(0.001, Math.min(clipFrameBudget(clip), Number.isFinite(requestedLength) ? requestedLength : 1))
+      : Math.max(1, Math.min(clipFrameBudget(clip), Math.round(Number.isFinite(requestedLength) ? requestedLength : 1)));
     if (isEditableClip(clip)) {
       getClipSublayers(clip).forEach((layer) => {
         const layerFrames = getSublayerFrames(clip, layer);
@@ -1983,9 +2241,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       }
     } else if (clip.type === 'motion') {
       clip.keyframes = (clip.keyframes || []).filter((keyframe) => keyframe.frame < nextLength);
+      clip.durationSeconds = nextLength / Math.max(1, fps);
       motionTransformDraft = null;
     }
     clip.duration = nextLength;
+    syncClipTimeSeconds(clip);
     renderClips();
     if (timelineMode === 'clips') renderComposition(globalPlaybackFrame);
     persist();
@@ -2012,6 +2272,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     change.durations[index] = change.applied;
     setSublayerDurations(change.clip, change.layer, change.durations);
     change.clip.duration = clipTimelineDuration(change.clip);
+    syncClipTimeSeconds(change.clip);
     syncFramePlaybackPosition();
     drawMain();
     syncFrameData();
@@ -2047,16 +2308,23 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
 
   function syncFrameData() {
     framesRow.replaceChildren();
-    ruler.replaceChildren();
+    if (timelineMode !== 'clips') {
+      ruler.replaceChildren();
+      ruler.style.position = '';
+      ruler.style.backgroundImage = '';
+      ruler.style.backgroundSize = '';
+    }
     const clip = activeClip();
     const timelineLayer = isEditableClip(clip) ? activeSublayer(clip) : null;
     const durations = timelineLayer ? getSublayerDurations(clip, timelineLayer) : frames.map(() => 1);
-    const totalTimelineFrames = Math.min(2400, Math.max(1, durations.reduce((sum, value) => sum + value, 0)));
-    for (let frame = 0; frame < totalTimelineFrames; frame++) {
-      const tick = document.createElement('div');
-      tick.className = 'ruler-tick';
-      tick.textContent = String(frame + 1).padStart(2, '0');
-      ruler.appendChild(tick);
+    const totalTimelineFrames = Math.min(timelineFrameLimit(), Math.max(1, durations.reduce((sum, value) => sum + value, 0)));
+    if (timelineMode !== 'clips') {
+      for (let frame = 0; frame < totalTimelineFrames; frame++) {
+        const tick = document.createElement('div');
+        tick.className = 'ruler-tick';
+        tick.textContent = String(frame + 1).padStart(2, '0');
+        ruler.appendChild(tick);
+      }
     }
     const unit = timelineUnit();
     frames.forEach((frame, index) => {
@@ -2147,7 +2415,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     $('#frameStatus').textContent = timelineMode === 'clips'
       ? `${formatTimelineSeconds(globalPlaybackFrame)} / ${formatTimelineSeconds(timelineEndFrame())} · ${clips.length} clips`
       : `${editableLayer ? `${editableLayer.name} · ` : ''}Fotograma ${current + 1} de ${frames.length} · ${currentExposure}f`;
-    ruler.style.width = `${Math.max($('#framesViewport').clientWidth - timelinePad(), totalTimelineFrames * unit)}px`;
+    if (timelineMode !== 'clips') {
+      ruler.style.width = `${Math.max($('#framesViewport').clientWidth - timelinePad(), totalTimelineFrames * unit)}px`;
+    }
     framesRow.style.width = `${Math.max($('#framesViewport').clientWidth - timelinePad(), totalTimelineFrames * unit)}px`;
     $('#frameCountMetric').textContent = String(frames.length).padStart(2, '0');
     const clipDurationFrames = timelineMode === 'frames' ? Math.max(clipTimelineDuration(clip), Number(clip?.duration) || 0) : timelineLength();
@@ -2156,6 +2426,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       ? (isPlaying ? framePlaybackCursor : sublayerFrameStartTime(clip, editableLayer, current))
       : timelineMode === 'clips' ? globalPlaybackFrame : current;
     setPlayheadPosition(cursor, timelineMode);
+    if (timelineMode === 'clips') updateTimelineTimeInput(cursor);
     $('#playBtn').classList.toggle('playing', isPlaying);
     $('#playBtn').innerHTML = isPlaying
       ? '<svg viewBox="0 0 24 24"><path d="M7 5h4v14H7zm7 0h4v14h-4z"/></svg><span>Pausar</span>'
@@ -2165,6 +2436,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       editableLayer.current = current;
       clip.current = current;
       clip.duration = Math.max(Number(clip.duration) || 0, clipTimelineDuration(clip));
+      syncClipTimeSeconds(clip);
       renderClips();
       if (!$('#sublayersModal').hidden) renderKeyframeEditor();
     }
@@ -2231,6 +2503,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     indexes.forEach((index) => { durations[index] = appliedExposure; });
     setSublayerDurations(clip, layer, durations);
     clip.duration = clipTimelineDuration(clip);
+    syncClipTimeSeconds(clip);
     syncFramePlaybackPosition();
     $('#stretchFrameModal').hidden = true;
     drawMain();
@@ -2239,7 +2512,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     persist();
     const targetLabel = allFrames ? 'todos los fotogramas' : `${indexes.length} fotograma${indexes.length === 1 ? '' : 's'}`;
     notify(appliedExposure < nextExposure
-      ? `Exposición aplicada a ${targetLabel}; ajustada a ${appliedExposure}f por el límite de 2400f`
+      ? `Exposición aplicada a ${targetLabel}; ajustada a ${appliedExposure}f por el tiempo máximo del clip`
       : `Exposición aplicada a ${targetLabel}`);
   }
 
@@ -2427,7 +2700,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     if (transform === undefined && timelineMode === 'frames' && isEditableClip(activeClip())) transform = currentRenderedLayerTransform();
     if (transform === undefined && timelineMode === 'clips' && tool === 'moveFrame' && activeClip()?.type === 'motion') {
       const clip = activeClip();
-      transform = motionTransformAtFrame(clip, Math.floor(globalPlaybackFrame - (Number(clip.start) || 0)));
+      transform = motionTransformAtFrame(clip, Math.max(0, globalPlaybackFrame - (Number(clip.start) || 0)));
     }
     if (transform) {
       const value = normalizedTransform(transform);
@@ -2461,7 +2734,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     }
     if (timelineMode === 'clips' && activeClip()?.type === 'motion') {
       const clip = activeClip();
-      const frame = Math.max(0, Math.floor(globalPlaybackFrame - (Number(clip.start) || 0)));
+      const frame = Math.max(0, globalPlaybackFrame - (Number(clip.start) || 0));
       return {
         kind: 'motion', clip, frame,
         bounds: motionSelectionBounds(clip, globalPlaybackFrame),
@@ -2879,6 +3152,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     if (isPlaying || event.target.closest('button,input,canvas:not(#artCanvas)')) return;
     const location = point(event);
     const insideCanvas = location.x >= 0 && location.y >= 0 && location.x < W && location.y < H;
+    const editableLayer = timelineMode === 'frames' && isEditableClip(activeClip()) ? activeSublayer() : null;
+    if (insideCanvas && editableLayer?.locked && !navigationMode) {
+      notify(`${editableLayer.name} está bloqueada; desbloquéala para editar`);
+      return;
+    }
     const canTransform = tool === 'moveFrame'
       && ((timelineMode === 'frames' && isEditableClip(activeClip()))
         || (timelineMode === 'clips' && activeClip()?.type === 'motion'));
@@ -3202,7 +3480,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const clip = activeClip();
     const layer = isEditableClip(clip) ? activeSublayer(clip) : null;
     const totalDuration = layer ? sublayerTimelineDuration(clip, layer) : frames.length;
-    if (frames.length >= 2400 || totalDuration >= clipFrameBudget(clip)) return notify('El clip ya alcanzó el límite de 2400 fotogramas');
+    if (frames.length >= MAX_DRAWING_FRAMES || totalDuration >= clipFrameBudget(clip)) return notify(`El clip ya alcanzó el límite de ${MAX_DRAWING_FRAMES} fotogramas`);
     pushHistory(true);
     current += 1;
     insertActiveFrame(current, blankFrame(), 1);
@@ -3222,7 +3500,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const durations = layer ? getSublayerDurations(clip, layer) : frames.map(() => 1);
     const totalDuration = durations.reduce((sum, value) => sum + value, 0);
     const remainingDuration = clipFrameBudget(clip) - totalDuration;
-    if (frames.length >= 2400 || remainingDuration < 1) return notify('El clip ya alcanzó el límite de 2400 fotogramas');
+    if (frames.length >= MAX_DRAWING_FRAMES || remainingDuration < 1) return notify(`El clip ya alcanzó el límite de ${MAX_DRAWING_FRAMES} fotogramas`);
     pushHistory(true);
     const exposure = Math.min(durations[current] || 1, remainingDuration);
     const duplicatedTransform = layer?.keyframes?.length ? transformAtFrame(layer, current) : null;
@@ -3303,7 +3581,14 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       renderSublayers();
       renderClips();
       persist();
-    } else if (action === 'up') moveSublayer(id, 1);
+    } else if (action === 'lock') {
+      layer.locked = !layer.locked;
+      renderSublayers();
+      syncClipHeader();
+      persist();
+      notify(layer.locked ? `${layer.name} bloqueada` : `${layer.name} desbloqueada`);
+    } else if (action === 'duplicate') duplicateSublayer(id);
+    else if (action === 'up') moveSublayer(id, 1);
     else if (action === 'down') moveSublayer(id, -1);
     else if (action === 'rename') renameSublayer(id);
     else if (action === 'delete') removeSublayer(id);
@@ -3321,10 +3606,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   });
   function seekClipEditorTo(frame) {
     const length = timelineLength();
-    globalPlaybackFrame = Math.max(0, Math.min(length, Math.floor(Number(frame) || 0)));
+    const requested = Number(frame);
+    globalPlaybackFrame = Math.max(0, Math.min(length, Number.isFinite(requested) ? requested : 0));
     const clip = activeClip();
     if (clip?.type === 'motion') {
-      motionEditorFrame = Math.max(0, Math.min(Math.max(1, Number(clip.duration) || 1) - 1,
+      motionEditorFrame = Math.max(0, Math.min(motionClipLastPosition(clip),
         globalPlaybackFrame - (Number(clip.start) || 0)));
       motionTransformDraft = null;
       if (!$('#motionEditorModal').hidden) renderMotionEditor(clip);
@@ -3393,14 +3679,14 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   $('#mkbPrevBtn').addEventListener('click', () => {
     const clip = activeClip();
     if (clip?.type !== 'motion') return;
-    const local = Math.floor(globalPlaybackFrame - (Number(clip.start) || 0));
+    const local = globalPlaybackFrame - (Number(clip.start) || 0);
     const prev = [...(clip.keyframes || [])].sort((a, b) => a.frame - b.frame).reverse().find((k) => k.frame < local);
     if (prev) seekClipEditorTo((Number(clip.start) || 0) + prev.frame);
   });
   $('#mkbNextBtn').addEventListener('click', () => {
     const clip = activeClip();
     if (clip?.type !== 'motion') return;
-    const local = Math.floor(globalPlaybackFrame - (Number(clip.start) || 0));
+    const local = globalPlaybackFrame - (Number(clip.start) || 0);
     const next = [...(clip.keyframes || [])].sort((a, b) => a.frame - b.frame).find((k) => k.frame > local);
     if (next) seekClipEditorTo((Number(clip.start) || 0) + next.frame);
   });
@@ -3497,8 +3783,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const marker = event.target.closest('[data-motion-frame]');
     const viewport = $('#motionTimelineViewport');
     const rect = $('#motionTimelineTrack').getBoundingClientRect();
+    const frameWidth = motionTimelineFrameWidth();
     const frame = marker ? Number(marker.dataset.motionFrame)
-      : Math.floor((event.clientX - rect.left + viewport.scrollLeft) / 24);
+      : Math.max(0, (event.clientX - rect.left + viewport.scrollLeft) / frameWidth - 0.5);
     setMotionEditorFrame(frame);
   });
   $('#motionTransformControls').addEventListener('input', updateMotionTransformDraftFromControls);
@@ -3530,8 +3817,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
         const probe = new Audio();
         probe.preload = 'metadata';
         probe.onloadedmetadata = () => {
-          clip.sourceDuration = Number.isFinite(probe.duration) ? probe.duration : 0;
-          clip.duration = Math.max(1, Math.min(clipFrameBudget(clip), Math.ceil((clip.sourceDuration || 1) * fps)));
+          clip.sourceDuration = Number.isFinite(probe.duration) && probe.duration > 0 ? probe.duration : 0;
+          clip.duration = Math.max(0.001, Math.min(clipFrameBudget(clip), (clip.sourceDuration || 1) * fps));
+          syncClipTimeSeconds(clip);
           renderClips();
           persist();
         };
@@ -3557,13 +3845,14 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const clip = clips.find((item) => item.id === card.dataset.clipId);
     if (action === 'delete') removeClip(card.dataset.clipId);
     else if (action === 'asset' && clip) chooseClipAsset(clip);
+    else if (action === 'settings' && clip) openClipSettings(clip.id);
     else if (action === 'motion-targets' && clip) selectClip(clip.id, { openTargetsModal: true });
     else selectClip(card.dataset.clipId);
   });
   function scrubRulerAtClientX(clientX) {
     const unit = timelineUnit();
     const rulerRect = ruler.getBoundingClientRect();
-    const rawFrame = Math.floor((clientX - rulerRect.left + 4) / unit);
+    const rawFrame = (clientX - rulerRect.left + 4) / unit;
     if (timelineMode === 'clips') {
       seekClipEditorTo(Math.max(0, Math.min(timelineLength(), rawFrame)));
     } else {
@@ -3625,7 +3914,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       return;
     }
     const trackRect = $('#clipsTrack').getBoundingClientRect();
-    const frame = Math.max(0, Math.min(timelineLength(), Math.floor((event.clientX - trackRect.left + 4) / timelineUnit())));
+    const frame = Math.max(0, Math.min(timelineLength(), (event.clientX - trackRect.left + 4) / timelineUnit()));
     seekClipEditorTo(frame);
   });
   $('#clipsTrack').addEventListener('pointerdown', (event) => {
@@ -3636,7 +3925,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       if (!clip) return;
       event.preventDefault();
       event.stopPropagation();
-      clipResizeState = { id: clip.id, startX: event.clientX, duration: clip.duration || clip.frames?.length || 1 };
+      clipResizeState = { id: clip.id, type: clip.type, startX: event.clientX, duration: clip.duration || clip.frames?.length || 1 };
       document.body.classList.add('clips-track-resize-active');
       handle.setPointerCapture?.(event.pointerId);
       return;
@@ -3644,7 +3933,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const block = event.target.closest('.timeline-clip-block');
     const clip = block && clips.find((item) => item.id === block.dataset.clipId);
     if (!clip) return;
-    clipMoveState = { id: clip.id, startX: event.clientX, startY: event.clientY, startFrame: Number(clip.start) || 0, startLayer: Number(clip.layer) || 0, moved: false };
+    clipMoveState = { id: clip.id, type: clip.type, startX: event.clientX, startY: event.clientY, startFrame: Number(clip.start) || 0, startLayer: Number(clip.layer) || 0, moved: false };
     document.body.classList.add('clips-track-move-active');
     block.setPointerCapture?.(event.pointerId);
   });
@@ -3667,13 +3956,16 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       const clip = clips.find((item) => item.id === clipResizeState.id);
       if (!clip) return;
       const unit = timelineUnit();
-      const duration = Math.max(1, Math.min(clipFrameBudget(clip),
-        Math.round(clipResizeState.duration + (event.clientX - clipResizeState.startX) / unit)));
+      const subframeTimed = ['motion', 'audio', 'video'].includes(clipResizeState.type);
+      const rawDuration = clipResizeState.duration + (event.clientX - clipResizeState.startX) / unit;
+      const duration = subframeTimed
+        ? Math.max(0.001, Math.min(clipFrameBudget(clip), rawDuration))
+        : Math.max(1, Math.min(clipFrameBudget(clip), Math.round(rawDuration)));
       const block = $('#clipsTrack').querySelector(`[data-clip-id="${CSS.escape(clip.id)}"]`);
       if (block) {
-        block.style.width = `${Math.max(unit - 7, duration * unit - 4)}px`;
+        block.style.width = `${Math.max(subframeTimed ? 14 : unit - 7, duration * unit - 4)}px`;
         const label = block.querySelector('small');
-        if (label) label.textContent = `${duration}f`;
+        if (label) label.textContent = clip.type === 'motion' ? formatTimelineSeconds(duration) : `${duration}f`;
       }
     }
     if (clipMoveState) {
@@ -3684,9 +3976,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       const deltaY = event.clientY - clipMoveState.startY;
       if (Math.hypot(deltaX, deltaY) > 5) clipMoveState.moved = true;
       if (!clipMoveState.moved) return;
-      const clipDuration = Math.max(1, Math.min(2400, Number(clip.duration) || 1));
-      const maxStart = Math.max(0, 2400 - clipDuration);
-      clip.start = Math.max(0, Math.min(maxStart, clipMoveState.startFrame + Math.round(deltaX / timelineUnit())));
+      const subframeTimed = ['motion', 'audio', 'video'].includes(clip.type);
+      const clipDuration = Math.max(subframeTimed ? 0.001 : 1, Math.min(timelineFrameLimit(), Number(clip.duration) || 1));
+      const maxStart = Math.max(0, timelineFrameLimit() - clipDuration);
+      clip.start = Math.max(0, Math.min(maxStart, clipMoveState.startFrame + deltaX / timelineUnit()));
+      clip.startSeconds = clip.start / Math.max(1, fps);
       if (clip.type !== 'background') {
         const trackRect = $('#clipsTrack').getBoundingClientRect();
         clip.layer = Math.max(0, Math.min(32, Math.floor((event.clientY - trackRect.top) / 36)));
@@ -3704,9 +3998,13 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       return;
     }
     if (clipResizeState) {
-      const clip = clips.find((item) => item.id === clipResizeState.id);
-      const duration = Math.max(1, Math.min(clipFrameBudget(clip),
-        Math.round(clipResizeState.duration + (event.clientX - clipResizeState.startX) / timelineUnit())));
+      const state = clipResizeState;
+      const clip = clips.find((item) => item.id === state.id);
+      const rawDuration = state.duration + (event.clientX - state.startX) / timelineUnit();
+      const subframeTimed = ['motion', 'audio', 'video'].includes(state.type);
+      const duration = subframeTimed
+        ? Math.max(0.001, Math.min(clip ? clipFrameBudget(clip) : timelineFrameLimit(), rawDuration))
+        : Math.max(1, Math.min(clip ? clipFrameBudget(clip) : timelineFrameLimit(), Math.round(rawDuration)));
       clipResizeState = null;
       document.body.classList.remove('clips-track-resize-active');
       if (clip) applyClipDuration(clip, duration);
@@ -3798,7 +4096,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       .sort((a, b) => (Number(a.layer) || 0) - (Number(b.layer) || 0));
     ordered.forEach((clip) => {
       const start = Math.max(0, Number(clip.start) || 0);
-      const localFrame = Math.floor(frameNumber - start);
+      const localFrame = frameNumber - start;
       const duration = Number(clip.duration) || sublayerFramesCount(clip);
       if (localFrame < 0 || localFrame >= duration) return;
       getClipSublayers(clip).forEach((layer) => drawSublayerFrame(ctx, clip, layer, frameNumber));
@@ -3806,6 +4104,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     drawFrameTransformOverlay();
     if (timelineMode === 'clips') {
       setPlayheadPosition(frameNumber, 'clips');
+      updateTimelineTimeInput(frameNumber);
       $('#frameStatus').textContent = `${formatTimelineSeconds(frameNumber)} / ${formatTimelineSeconds(timelineEndFrame())} · ${clips.length} clips`;
       if (activeClip()?.type === 'motion' && !isPlaying) renderMotionKeyframeBar(activeClip());
       if (isPlaying) syncAudioToFrame(frameNumber);
@@ -3825,7 +4124,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       const clip = activeClip();
       return (Number(clip.start) || 0) + sublayerFrameStartTime(clip, activeSublayer(clip), current);
     }
-    return Math.max(0, Math.floor(globalPlaybackFrame));
+    return Math.max(0, Number(globalPlaybackFrame) || 0);
   }
   async function renderExportFrame(context, frameNumber, opaque = false) {
     context.clearRect(0, 0, W, H);
@@ -3842,7 +4141,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     const animations = clips.filter((clip) => clip.type === 'animation')
       .sort((a, b) => (Number(a.layer) || 0) - (Number(b.layer) || 0));
     for (const clip of animations) {
-      const localTime = Math.floor(frameNumber - (Number(clip.start) || 0));
+      const localTime = frameNumber - (Number(clip.start) || 0);
       const duration = Number(clip.duration) || clipTimelineDuration(clip);
       if (localTime < 0 || localTime >= duration) continue;
       for (const layer of getClipSublayers(clip)) {
@@ -3885,7 +4184,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       const durationSeconds = totalFrames / fps;
       const prepared = [];
       for (const clip of sources) {
-        const startFrame = Math.max(0, Math.floor(Number(clip.start) || 0));
+        const startFrame = Math.max(0, Number(clip.start) || 0);
         if (startFrame >= totalFrames) continue;
         const start = startFrame / fps;
         const remaining = Math.min(Number(clip.duration) || durationSeconds * fps, totalFrames - startFrame) / fps;
@@ -3950,47 +4249,153 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     updateFrameEditorControls();
     if (!$('#sublayersModal').hidden) renderKeyframeEditor();
   }
-  function playbackTick() {
+  function playbackTick(timestamp = performance.now()) {
+    if (!isPlaying || !playbackClock) return;
+    const elapsedSeconds = Math.max(0, (timestamp - playbackClock.startedAt) / 1000);
     if (timelineMode === 'clips') {
       const length = timelineLength();
-      globalPlaybackFrame = globalPlaybackFrame + 1 >= length ? 0 : globalPlaybackFrame + 1;
+      const loopSeconds = Math.max(1 / fps, length / fps);
+      const positionSeconds = (playbackClock.startFrame / fps + elapsedSeconds) % loopSeconds;
+      globalPlaybackFrame = positionSeconds * fps;
       renderComposition(globalPlaybackFrame, false);
-      return;
+      updateTimelineTimeInput(globalPlaybackFrame);
+    } else {
+      const selected = activeClip();
+      const layer = activeSublayer(selected);
+      const clipDuration = Math.max(sublayerTimelineDuration(selected, layer), Number(selected?.duration) || 1);
+      framePlaybackCursor = (playbackClock.startCursor + elapsedSeconds * fps) % clipDuration;
+      current = sublayerFrameIndexAtTime(selected, layer, framePlaybackCursor);
+      if (isEditableClip(selected)) globalPlaybackFrame = (Number(selected.start) || 0) + framePlaybackCursor;
+      drawMain();
+      updatePlaybackFrameView();
     }
-    const selected = activeClip();
-    const layer = activeSublayer(selected);
-    const clipDuration = Math.max(sublayerTimelineDuration(selected, layer), Number(selected?.duration) || 1);
-    framePlaybackCursor = (framePlaybackCursor + 1) % clipDuration;
-    current = sublayerFrameIndexAtTime(selected, layer, framePlaybackCursor);
-    if (isEditableClip(selected)) globalPlaybackFrame = (Number(selected.start) || 0) + framePlaybackCursor;
-    drawMain();
-    updatePlaybackFrameView();
+    playTimer = requestAnimationFrame(playbackTick);
   }
   function startPlaybackTimer() {
-    clearInterval(playTimer);
+    if (playTimer) cancelAnimationFrame(playTimer);
+    const now = performance.now();
+    playbackClock = { startedAt: now, startFrame: globalPlaybackFrame, startCursor: framePlaybackCursor };
     if (timelineMode === 'clips') {
       renderComposition(globalPlaybackFrame, false);
       syncAudioToFrame(globalPlaybackFrame);
     }
-    playTimer = setInterval(playbackTick, 1000 / fps);
+    playTimer = requestAnimationFrame(playbackTick);
+  }
+  function syncFpsControls() {
+    $('#fpsLabel').textContent = fps;
+    $('#fpsMetric').innerHTML = `${fps} <small>fps</small>`;
+    $('#fpsControlValue').textContent = `${fps} fps`;
+    $('#fpsStepperValue').textContent = String(fps);
+    $('#fpsDecrease').disabled = fps <= 1;
+    $('#fpsIncrease').disabled = fps >= 60;
+  }
+  function rescaleClipForFps(clip, nextFps, previousFps) {
+    if (!clip) return;
+    const startSeconds = clipStartSeconds(clip, previousFps);
+    const durationSeconds = clipDurationSeconds(clip, previousFps);
+    const layerDurationSeconds = isEditableClip(clip)
+      ? getClipSublayers(clip).map((layer) => getSublayerDurationSeconds(clip, layer, previousFps)) : [];
+    clip.start = Math.min(timelineFrameLimit(nextFps) - 1, startSeconds * nextFps);
+    clip.startSeconds = clip.start / nextFps;
+    if (isEditableClip(clip)) {
+      getClipSublayers(clip).forEach((layer, index) => {
+        setSublayerDurationsFromSeconds(clip, layer, layerDurationSeconds[index], nextFps);
+      });
+    }
+    const contentDurationSeconds = layerDurationSeconds.reduce((longest, values) =>
+      Math.max(longest, values.reduce((sum, value) => sum + value, 0)), 0);
+    const stableDurationSeconds = Math.max(durationSeconds, contentDurationSeconds, 0.001);
+    const maximumDuration = Math.max(0.001, timelineFrameLimit(nextFps) - clip.start);
+    clip.duration = Math.max(0.001, Math.min(maximumDuration, stableDurationSeconds * nextFps));
+    clip.durationSeconds = clip.duration / nextFps;
+    if (clip.type === 'motion') {
+      clip.keyframes = (clip.keyframes || []).map((keyframe) => {
+        const time = motionKeyframeTime(keyframe, previousFps);
+        return { ...keyframe, time, frame: time * nextFps };
+      }).filter((keyframe) => keyframe.time < clip.durationSeconds);
+    }
   }
   function setFps(value) {
-    fps = value;
-    $('#fpsLabel').textContent = value;
-    $('#fpsMetric').innerHTML = `${value} <small>fps</small>`;
-    $('#fpsControl').innerHTML = `${value} fps <span>⌄</span>`;
+    if (exportInProgress) return;
+    const nextFps = normalizeFps(value, 1);
+    if (nextFps === fps) return;
+    const previousFps = fps;
+    const playheadSeconds = Math.max(0, Number(globalPlaybackFrame) || 0) / previousFps;
+    const frameCursorSeconds = Math.max(0, Number(framePlaybackCursor) || 0) / previousFps;
+    clips.forEach((clip) => rescaleClipForFps(clip, nextFps, previousFps));
+    fps = nextFps;
+    syncTimelineScale();
+    const selected = activeClip();
+    if (timelineMode === 'frames' && isEditableClip(selected)) {
+      framePlaybackCursor = frameCursorSeconds * fps;
+      globalPlaybackFrame = (Number(selected.start) || 0) + framePlaybackCursor;
+      const layer = activeSublayer(selected);
+      current = sublayerFrameIndexAtTime(selected, layer, framePlaybackCursor);
+    } else {
+      globalPlaybackFrame = Math.max(0, Math.min(timelineLength(), playheadSeconds * fps));
+    }
+    if (selected?.type === 'motion') {
+      motionEditorFrame = Math.max(0, globalPlaybackFrame - (Number(selected.start) || 0));
+      motionTransformDraft = null;
+    }
+    syncFpsControls();
+    if (!$('#motionEditorModal').hidden && selected?.type === 'motion') renderMotionEditor(selected);
+    if (timelineMode === 'clips') renderComposition(globalPlaybackFrame);
+    else drawMain();
+    updateTimelineTimeInput(globalPlaybackFrame, true);
     if (isPlaying) startPlaybackTimer();
     syncFrameData();
+    renderClips();
     persist();
   }
-  $('#fpsControl').addEventListener('click', () => {
-    const values = [6, 8, 12, 15, 24];
-    setFps(values[(values.indexOf(fps) + 1) % values.length]);
-    notify(`Velocidad: ${fps} fps`);
+  $('#fpsControl').addEventListener('click', (event) => {
+    event.stopPropagation();
+    const stepper = $('#fpsStepper');
+    stepper.hidden = !stepper.hidden;
+    event.currentTarget.setAttribute('aria-expanded', String(!stepper.hidden));
+  });
+  $('#fpsDecrease').addEventListener('click', () => {
+    setFps(fps - 1);
+    notify(`Velocidad: ${fps} FPS`);
+  });
+  $('#fpsIncrease').addEventListener('click', () => {
+    setFps(fps + 1);
+    notify(`Velocidad: ${fps} FPS`);
+  });
+  document.addEventListener('pointerdown', (event) => {
+    if (!event.target.closest('.fps-control-wrap')) {
+      $('#fpsStepper').hidden = true;
+      $('#fpsControl').setAttribute('aria-expanded', 'false');
+    }
+  });
+  function commitTimelineTimeInput() {
+    const input = $('#timelineTimeInput');
+    const seconds = parseSecondsInput(input.value);
+    if (!Number.isFinite(seconds) || seconds < 0) {
+      updateTimelineTimeInput(globalPlaybackFrame, true);
+      notify('Escribe un tiempo válido, por ejemplo 1,25');
+      return;
+    }
+    if (isPlaying) stopPlayback();
+    const maximumSeconds = timelineLength() / Math.max(1, fps);
+    const position = Math.max(0, Math.min(maximumSeconds, seconds));
+    seekClipEditorTo(position * fps);
+    updateTimelineTimeInput(globalPlaybackFrame, true);
+    if (position !== seconds) notify('El cabezal se ajustó al final de la composición');
+  }
+  $('#timelineTimeInput').addEventListener('change', commitTimelineTimeInput);
+  $('#timelineTimeInput').addEventListener('blur', () => updateTimelineTimeInput(globalPlaybackFrame, true));
+  $('#timelineTimeInput').addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    commitTimelineTimeInput();
+    event.currentTarget.blur();
   });
   function stopPlayback() {
     isPlaying = false;
-    clearInterval(playTimer);
+    if (playTimer) cancelAnimationFrame(playTimer);
+    playTimer = 0;
+    playbackClock = null;
     pauseAllAudio();
     syncFrameData();
   }
@@ -4033,7 +4438,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     if (exportInProgress) return;
     exportInProgress = true;
     const frame = currentCompositeFrame();
-    const name = `${safeFileName(projectName)}-fotograma-${String(frame + 1).padStart(2, '0')}.png`;
+    const name = `${safeFileName(projectName)}-fotograma-${String(Math.floor(frame) + 1).padStart(2, '0')}.png`;
     try {
       const dataUrl = await exportCompositeData();
       if (Capacitor.isNativePlatform()) {
@@ -4066,7 +4471,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     [exportButton, pngButton, mp4Button].forEach((button) => { button.disabled = true; });
     if (isPlaying) stopPlayback();
     saveActiveClipFrames();
-    const totalFrames = Math.max(1, timelineLength());
+    const totalFrames = Math.max(1, Math.ceil(timelineLength()));
     const exportFps = Math.max(1, Number(fps) || 12);
     const target = new BufferTarget();
     const audioTracks = [];
@@ -4199,7 +4604,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   }
   function newProjectRecord(name, frameCanvases = [blankFrame()], projectFps = 12) {
     const id = createId();
-    const cappedFrames = frameCanvases.slice(0, 2400);
+    const cappedFrames = frameCanvases.slice(0, MAX_DRAWING_FRAMES);
     const savedFrames = cappedFrames.map(frameData);
     const clip = makeAnimationClip('Animación 1', cappedFrames);
     return {
@@ -4307,14 +4712,14 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     if (sequence !== loadSequence) return;
     activeProjectId = record.id;
     projectName = record.name || 'Sin título';
-    fps = Number(record.fps) || 12;
+    fps = normalizeFps(record.fps);
     fillTolerance = Number.isFinite(Number(record.fillTolerance)) ? Math.max(0, Math.min(100, Number(record.fillTolerance))) : 18;
     stretchFrameEnabled = true;
     activeStretchBarFrame = null;
     selectedStretchFrames.clear();
     frames = incoming.length ? incoming : [blankFrame()];
     current = Math.max(0, Math.min(Number(record.current) || 0, frames.length - 1));
-    clips = normalizeClipData(record.clips, record.frames || [], record.current);
+    clips = normalizeClipData(record.clips, record.frames || [], record.current, fps);
     activeClipId = clips.some((clip) => clip.id === record.activeClipId)
       ? record.activeClipId : (clips.find((clip) => clip.type === 'animation') || clips[0]).id;
     const loadedClip = activeClip();
@@ -4348,9 +4753,8 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     persist();
   }
   function setFpsDisplay() {
-    $('#fpsLabel').textContent = fps;
-    $('#fpsMetric').innerHTML = `${fps} <small>fps</small>`;
-    $('#fpsControl').innerHTML = `${fps} fps <span>⌄</span>`;
+    syncFpsControls();
+    updateTimelineTimeInput(globalPlaybackFrame, true);
   }
   $('#newProjectBtn').addEventListener('click', async () => {
     const name = prompt('Nombre del proyecto', 'Nuevo proyecto');
@@ -4513,17 +4917,34 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     frames = state.frames;
     current = Math.max(0, Math.min(Number(state.current) || 0, frames.length - 1));
     invalidateFrameCache(frames[current]);
-    framePlaybackCursor = Number.isFinite(Number(state.framePlaybackCursor)) ? Number(state.framePlaybackCursor) : current;
-    globalPlaybackFrame = Number.isFinite(Number(state.globalPlaybackFrame)) ? Number(state.globalPlaybackFrame) : globalPlaybackFrame;
+    const savedCursorSeconds = Number(state.framePlaybackSeconds);
+    framePlaybackCursor = Number.isFinite(savedCursorSeconds) ? savedCursorSeconds * fps
+      : Number.isFinite(Number(state.framePlaybackCursor)) ? Number(state.framePlaybackCursor) : current;
+    const savedGlobalSeconds = Number(state.globalPlaybackSeconds);
+    globalPlaybackFrame = Number.isFinite(savedGlobalSeconds) ? savedGlobalSeconds * fps
+      : Number.isFinite(Number(state.globalPlaybackFrame)) ? Number(state.globalPlaybackFrame) : globalPlaybackFrame;
     selectedStretchFrames = new Set(state.selectedStretchFrames || []);
     if (layer) {
       setSublayerFrames(clip, layer, frames.map(frameData));
-      if (Array.isArray(state.frameDurations)) setSublayerDurations(clip, layer, state.frameDurations);
+      if (Array.isArray(state.frameDurationSeconds)) setSublayerDurationsFromSeconds(clip, layer, state.frameDurationSeconds, fps);
+      else if (Array.isArray(state.frameDurations)) setSublayerDurations(clip, layer, state.frameDurations);
       layer.keyframes = (state.keyframes || []).map((keyframe) => ({ ...keyframe }));
-      clip.duration = Math.max(Number(state.clipDuration) || 1, clipTimelineDuration(clip));
+      const savedClipDurationSeconds = Number(state.clipDurationSeconds);
+      const savedClipDuration = Number.isFinite(savedClipDurationSeconds) && savedClipDurationSeconds > 0
+        ? savedClipDurationSeconds * fps : Number(state.clipDuration) || 1;
+      clip.duration = Math.max(savedClipDuration, clipTimelineDuration(clip));
+      syncClipTimeSeconds(clip);
     } else if (clip?.type === 'motion') {
-      clip.keyframes = (state.motionKeyframes || []).map((keyframe) => ({ ...keyframe }));
+      clip.keyframes = (state.motionKeyframes || []).map((keyframe) => {
+        const time = Number(keyframe.time);
+        return Number.isFinite(time) ? { ...keyframe, frame: time * fps } : { ...keyframe };
+      });
       clip.targets = (state.motionTargets || []).map((target) => ({ ...target }));
+      const savedClipDurationSeconds = Number(state.clipDurationSeconds);
+      if (Number.isFinite(savedClipDurationSeconds) && savedClipDurationSeconds > 0) {
+        clip.duration = savedClipDurationSeconds * fps;
+        clip.durationSeconds = savedClipDurationSeconds;
+      }
       motionTransformDraft = null;
     }
     keyframeDraft = null;
@@ -4852,6 +5273,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       $('#fillSettingsModal').hidden = true;
       $('#clipsModal').hidden = true;
       $('#clipTypeMenu').hidden = true;
+      closeClipSettings();
+      $('#fpsStepper').hidden = true;
+      $('#fpsControl').setAttribute('aria-expanded', 'false');
       $('#motionEditorModal').hidden = true;
       $('#stretchFrameModal').hidden = true;
       $('#resourcesModal').hidden = true;
@@ -4900,17 +5324,32 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     if (event.code === 'Space') spaceDown = false;
   });
 
-  function normalizeClipData(inputClips, fallbackFrames = [], fallbackCurrent = 0) {
+  function normalizeClipData(inputClips, fallbackFrames = [], fallbackCurrent = 0, savedFps = fps) {
+    const dataFps = normalizeFps(savedFps);
+    const dataFrameLimit = timelineFrameLimit(dataFps);
     const types = new Set(['animation', 'motion', 'video', 'background', 'reference', 'audio']);
     const validFrames = (value) => Array.isArray(value)
-      ? value.filter((frame) => typeof frame === 'string' && frame.startsWith('data:image/')).slice(0, 2400) : [];
-    const normalizedDurations = (saved, count) => normalizeFrameDurations(saved, count);
-    const normalizedKeyframes = (saved, maxFrame) => (Array.isArray(saved) ? saved : [])
-      .filter((keyframe) => keyframe && Number.isFinite(Number(keyframe.frame)))
-      .map((keyframe) => ({
-        frame: Math.max(0, Math.min(maxFrame, Math.floor(Number(keyframe.frame)))),
-        ...normalizedTransform(keyframe),
-      }))
+      ? value.filter((frame) => typeof frame === 'string' && frame.startsWith('data:image/')).slice(0, MAX_DRAWING_FRAMES) : [];
+    const normalizedDurations = (saved, count) => normalizeFrameDurations(saved, count, dataFrameLimit);
+    const normalizedDurationSeconds = (saved, frameDurations, sourceFps) => Array.from({ length: frameDurations.length }, (_, index) => {
+      const value = Number(saved?.[index]);
+      return Number.isFinite(value) && value > 0 ? value : frameDurations[index] / Math.max(1, sourceFps);
+    });
+    const normalizedKeyframes = (saved, maxFrame, stableSeconds = false, maxSeconds = Infinity) => (Array.isArray(saved) ? saved : [])
+      .filter((keyframe) => keyframe && (Number.isFinite(Number(keyframe.frame))
+        || (stableSeconds && Number.isFinite(Number(keyframe.time)))))
+      .map((keyframe) => {
+        if (stableSeconds) {
+          const legacyTime = Math.max(0, Number(keyframe.frame) || 0) / dataFps;
+          const time = Math.max(0, Math.min(maxSeconds,
+            Number.isFinite(Number(keyframe.time)) ? Number(keyframe.time) : legacyTime));
+          return { frame: Math.max(0, Math.min(maxFrame, time * dataFps)), time, ...normalizedTransform(keyframe) };
+        }
+        return {
+          frame: Math.max(0, Math.min(maxFrame, Math.floor(Number(keyframe.frame)))),
+          ...normalizedTransform(keyframe),
+        };
+      })
       .sort((a, b) => a.frame - b.frame);
     const blankData = frameData(blankFrame());
     const safeFallbackFrames = validFrames(fallbackFrames);
@@ -4932,6 +5371,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       const savedBaseDurations = Array.isArray(clip.frameDurations) && clip.frameDurations.length
         ? clip.frameDurations : rawBaseLayer?.frameDurations;
       const baseDurations = normalizedDurations(savedBaseDurations, baseFrames.length);
+      const savedBaseDurationSeconds = Array.isArray(clip.frameDurationSeconds) && clip.frameDurationSeconds.length
+        ? clip.frameDurationSeconds : rawBaseLayer?.frameDurationSeconds;
+      const baseDurationSeconds = normalizedDurationSeconds(savedBaseDurationSeconds, baseDurations, dataFps);
       const sublayers = [];
       const seenLayerIds = new Set();
       const sourceLayers = rawLayerData.length ? rawLayerData : [{ id: baseSublayerId, name: 'Capa 1', visible: true, opacity: 1, current: clip.current }];
@@ -4942,19 +5384,23 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
         seenLayerIds.add(layerId);
         const savedLayerFrames = validFrames(rawLayer.frames);
         const layerFrames = isBase ? baseFrames : (savedLayerFrames.length ? savedLayerFrames : [blankData]);
+        const layerDurations = isBase ? baseDurations : normalizedDurations(rawLayer.frameDurations, layerFrames.length);
+        const layerDurationSeconds = isBase ? baseDurationSeconds
+          : normalizedDurationSeconds(rawLayer.frameDurationSeconds, layerDurations, dataFps);
         const normalizedLayer = {
           id: layerId,
           type: clip.type,
           name: typeof rawLayer.name === 'string' && rawLayer.name.trim() ? rawLayer.name.trim() : `Capa ${layerIndex + 1}`,
           current: Math.max(0, Math.min(Number(rawLayer.current) || 0, Math.max(0, layerFrames.length - 1))),
           visible: rawLayer.visible !== false,
+          locked: rawLayer.locked === true,
           opacity: Number.isFinite(Number(rawLayer.opacity)) ? Math.max(0, Math.min(1, Number(rawLayer.opacity))) : 1,
           keyframes: normalizedKeyframes(rawLayer.keyframes, Math.max(0, layerFrames.length - 1)),
         };
-        if (isBase) normalizedLayer.frameDurations = baseDurations;
-        else {
+        normalizedLayer.frameDurations = layerDurations;
+        if (!isBase) {
           normalizedLayer.frames = layerFrames;
-          normalizedLayer.frameDurations = normalizedDurations(rawLayer.frameDurations, layerFrames.length);
+          normalizedLayer.frameDurationSeconds = layerDurationSeconds;
         }
         sublayers.push(normalizedLayer);
       });
@@ -4962,12 +5408,30 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       const finalBaseId = finalBaseLayer.id;
       const frameDuration = Math.max(baseDurations.reduce((sum, value) => sum + value, 0),
         ...sublayers.map((layer) => layer.frameDurations.reduce((sum, value) => sum + value, 0)), 1);
+      const frameDurationSeconds = Math.max(baseDurationSeconds.reduce((sum, value) => sum + value, 0),
+        ...sublayers.map((layer) => (layer.id === baseSublayerId ? baseDurationSeconds : layer.frameDurationSeconds)
+          .reduce((sum, value) => sum + value, 0)), 1 / dataFps);
       const rawDefaultDuration = isEditableClip(clip) ? frameDuration : clip.type === 'video' || isMotion ? 24 : 1;
-      const duration = Math.max(1, Math.min(2400, Math.round(Number(clip.duration) || rawDefaultDuration)));
-      const clipDuration = isEditableClip(clip) ? Math.min(2400, Math.max(frameDuration, duration)) : duration;
-      const requestedStart = Number.isFinite(savedStart) ? Math.max(0, Math.min(2399, Math.round(savedStart)))
-        : ['animation', 'motion', 'video', 'audio'].includes(clip.type) ? cursor : 0;
-      const start = Math.min(requestedStart, Math.max(0, 2400 - clipDuration));
+      const savedDurationSeconds = Number(clip.durationSeconds);
+      const hasSavedDurationSeconds = Number.isFinite(savedDurationSeconds) && savedDurationSeconds > 0;
+      const sourceDuration = Number(clip.sourceDuration);
+      const requestedDuration = hasSavedDurationSeconds ? savedDurationSeconds * dataFps
+        : clip.type === 'audio' && Number.isFinite(sourceDuration) && sourceDuration > 0 ? sourceDuration * dataFps
+          : Number(clip.duration) || rawDefaultDuration;
+      const subframeDuration = isEditableClip(clip) || isMotion || ['audio', 'video'].includes(clip.type);
+      const duration = subframeDuration
+        ? Math.max(0.001, Math.min(dataFrameLimit, requestedDuration))
+        : Math.max(1, Math.min(dataFrameLimit, Math.round(requestedDuration)));
+      const clipDuration = isEditableClip(clip) ? Math.min(dataFrameLimit, Math.max(frameDuration, duration)) : duration;
+      const savedStartSeconds = Number(clip.startSeconds);
+      const hasSavedStartSeconds = Number.isFinite(savedStartSeconds) && savedStartSeconds >= 0;
+      const requestedStart = hasSavedStartSeconds
+        ? Math.max(0, Math.min(dataFrameLimit - 1, savedStartSeconds * dataFps))
+        : Number.isFinite(savedStart) ? Math.max(0, Math.min(dataFrameLimit - 1, savedStart))
+          : ['animation', 'motion', 'video', 'audio'].includes(clip.type) ? cursor : 0;
+      const start = Math.min(requestedStart, Math.max(0, dataFrameLimit - clipDuration));
+      const startSeconds = start / dataFps;
+      const durationSeconds = clipDuration / dataFps;
       if (['animation', 'motion', 'video', 'audio'].includes(clip.type)) cursor = Math.max(cursor, start + clipDuration);
       const motionCount = validClips.slice(0, index).filter((item) => item.type === 'motion').length;
       const defaultMotionName = `Movimiento De keyframes${motionCount ? ` ${motionCount + 1}` : ''}`;
@@ -4977,12 +5441,15 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
           : isMotion ? defaultMotionName : `${clipTypeName(clip.type)} ${index + 1}`,
         type: clip.type,
         start,
+        startSeconds,
         layer: Math.max(0, Math.min(32, Number.isFinite(Number(clip.layer)) ? Number(clip.layer) : clip.type === 'background' ? 0 : index + 1)),
         duration: clipDuration,
+        durationSeconds,
       };
       if (isEditableClip(clip)) {
         normalizedClip.frames = baseFrames;
         normalizedClip.frameDurations = baseDurations;
+        normalizedClip.frameDurationSeconds = baseDurationSeconds;
         normalizedClip.current = Math.max(0, Math.min(Number(clip.current) || Number(finalBaseLayer.current) || 0, baseFrames.length - 1));
         normalizedClip.baseSublayerId = finalBaseId;
         normalizedClip.activeSublayerId = sublayers.some((layer) => layer.id === clip.activeSublayerId) ? clip.activeSublayerId : finalBaseId;
@@ -4990,7 +5457,9 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
         if (clip.type === 'reference') normalizedClip.opacity = Math.max(0.05, Math.min(1, Number(clip.opacity) || 0.26));
       }
       if (isMotion) {
-        normalizedClip.keyframes = normalizedKeyframes(clip.keyframes, 2399);
+        normalizedClip.startSeconds = startSeconds;
+        normalizedClip.durationSeconds = durationSeconds;
+        normalizedClip.keyframes = normalizedKeyframes(clip.keyframes, dataFrameLimit - 1, true, Math.max(0, durationSeconds - 0.000001));
         normalizedClip.targets = Array.isArray(clip.targets) ? clip.targets
           .filter((target) => target && typeof target.clipId === 'string' && typeof target.sublayerId === 'string')
           .map((target) => ({ clipId: target.clipId, sublayerId: target.sublayerId })) : [];
@@ -5008,9 +5477,11 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
       const seedFrames = safeFallbackFrames.length ? [...safeFallbackFrames] : [blankData];
       normalized.unshift({
         id: createId(), name: 'Animación 1', type: 'animation', frames: seedFrames, frameDurations: seedFrames.map(() => 1),
+        frameDurationSeconds: seedFrames.map(() => 1 / dataFps),
         current: Math.max(0, Math.min(Number(fallbackCurrent) || 0, seedFrames.length - 1)),
-        duration: Math.max(1, seedFrames.length), start: 0, layer: 1, baseSublayerId: rootId, activeSublayerId: rootId,
-        sublayers: [{ id: rootId, name: 'Capa 1', type: 'animation', current: Number(fallbackCurrent) || 0, visible: true, opacity: 1, keyframes: [] }],
+        duration: Math.max(1, seedFrames.length), start: 0, startSeconds: 0, durationSeconds: seedFrames.length / dataFps,
+        layer: 1, baseSublayerId: rootId, activeSublayerId: rootId,
+        sublayers: [{ id: rootId, name: 'Capa 1', type: 'animation', current: Number(fallbackCurrent) || 0, visible: true, locked: false, opacity: 1, keyframes: [] }],
       });
     }
     const validTargetIds = new Set(normalized.filter((clip) => clip.type === 'animation')
@@ -5022,15 +5493,16 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   }
   function normalizeProjectRecord(project) {
     const id = typeof project.id === 'string' ? project.id : createId();
-    const savedFrames = Array.isArray(project.frames) ? project.frames.slice(0, 2400) : [];
-    const clips = normalizeClipData(project.clips, savedFrames, Number(project.current) || 0);
+    const projectFps = normalizeFps(project.fps);
+    const savedFrames = Array.isArray(project.frames) ? project.frames.slice(0, MAX_DRAWING_FRAMES) : [];
+    const clips = normalizeClipData(project.clips, savedFrames, Number(project.current) || 0, projectFps);
     const activeClipId = clips.some((clip) => clip.id === project.activeClipId)
       ? project.activeClipId : clips.find((clip) => clip.type === 'animation')?.id || clips[0].id;
     const active = clips.find((clip) => clip.id === activeClipId);
     return {
       id,
       name: typeof project.name === 'string' && project.name.trim() ? project.name : 'Sin título',
-      fps: Number(project.fps) || 12,
+      fps: projectFps,
       current: Number(project.current) || 0,
       fillTolerance: Number.isFinite(Number(project.fillTolerance)) ? Math.max(0, Math.min(100, Number(project.fillTolerance))) : 18,
       brush: { ...defaultBrushSettings(), ...(project.brush || {}) },
@@ -5069,7 +5541,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     }
     const record = activeRecord();
     projectName = record.name;
-    fps = Number(record.fps) || 12;
+    fps = normalizeFps(record.fps);
     fillTolerance = Number.isFinite(Number(record.fillTolerance)) ? Math.max(0, Math.min(100, Number(record.fillTolerance))) : 18;
     stretchFrameEnabled = true;
     applyProjectBrush(record.brush);
@@ -5081,7 +5553,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
     frames = await Promise.all((record.frames || []).map(restoreData));
     if (!frames.length) frames = [blankFrame()];
     current = Math.max(0, Math.min(Number(record.current) || 0, frames.length - 1));
-    clips = normalizeClipData(record.clips, record.frames || [], record.current);
+    clips = normalizeClipData(record.clips, record.frames || [], record.current, fps);
     activeClipId = clips.some((clip) => clip.id === record.activeClipId)
       ? record.activeClipId : (clips.find((clip) => clip.type === 'animation') || clips[0]).id;
     const startupClip = activeClip();
@@ -5114,6 +5586,7 @@ import { AudioBufferSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output,
   function handleViewportResize() {
     cancelAnimationFrame(resizeSyncRaf);
     resizeSyncRaf = requestAnimationFrame(() => {
+      syncTimelineScale();
       applyCameraView();
       if (timelineMode === 'clips') {
         renderComposition(globalPlaybackFrame);
